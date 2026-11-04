@@ -52,4 +52,5 @@ export interface LiveKitTokenRequest {
 export interface LiveKitTokenResponse {
   token: string;
   wsUrl: string;
+  sessionToken: string;
 }

@@ -139,7 +139,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
       <div className="relative" ref={dropdownRef}>
 
         {/* ── Ana kontrol çubuğu ── */}
-        <div className="flex items-center justify-center gap-1.5 p-2 bg-[#101320] rounded-xl border border-[#23253a]">
+        <div className="flex items-center justify-center gap-1.5 p-2 bg-[#12162a] rounded-xl border border-[#262c47]">
 
           {/* Mikrofon */}
           <div className="relative flex items-center">
@@ -147,26 +147,29 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
               <TooltipTrigger asChild>
                 <Button
                   variant="ghost" size="icon" onClick={toggleMute}
+                  aria-label={isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
                   className={`rounded-full w-9 h-9 transition-all duration-200 ${
                     pttEnabled
-                      ? 'text-[#7c8dbb] opacity-40 cursor-default'
+                      ? 'text-[#9aa7d0] opacity-40 cursor-default'
                       : isMuted
                         ? 'text-red-500 hover:text-red-400 hover:bg-red-500/10'
-                        : 'text-[#e5eaff] hover:text-[#2ec8fa] hover:bg-[#2ec8fa22]'
+                        : 'text-[#e8ecff] hover:text-[#2ec8fa] hover:bg-[#2ec8fa22]'
                   }`}
                   disabled={pttEnabled}
                 >
                   {isMuted ? <MicOff size={18} /> : <Mic size={18} />}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="top" className="bg-[#101320] text-[#e5eaff] border-[#23253a]">
+              <TooltipContent side="top" className="bg-[#12162a] text-[#e8ecff] border-[#262c47]">
                 <p>{pttEnabled ? 'PTT aktifken mikrofon PTT tuşuyla kontrol edilir' : isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat'}</p>
               </TooltipContent>
             </Tooltip>
             {hasInputDevices && (
               <button
                 onClick={() => { setOpenDropdown(openDropdown === 'mic' ? null : 'mic'); setPttPanel(null); }}
-                className={`w-4 h-4 flex items-center justify-center rounded-full transition-all -ml-1.5 ${openDropdown === 'mic' ? 'text-[#2ec8fa] bg-[#2ec8fa22]' : 'text-[#7c8dbb] hover:text-[#aab7e7]'}`}
+                aria-label="Mikrofon seç"
+                aria-expanded={openDropdown === 'mic'}
+                className={`w-4 h-4 flex items-center justify-center rounded-full transition-all -ml-1.5 ${openDropdown === 'mic' ? 'text-[#2ec8fa] bg-[#2ec8fa22]' : 'text-[#9aa7d0] hover:text-[#c3cdee]'}`}
               >
                 <ChevronDown size={10} />
               </button>
@@ -179,21 +182,24 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
               <TooltipTrigger asChild>
                 <Button
                   variant="ghost" size="icon" onClick={toggleDeafen}
+                  aria-label={isDeafened ? 'Sesi aç' : 'Sessize al'}
                   className={`rounded-full w-9 h-9 transition-all duration-200 ${
-                    isDeafened ? 'text-red-500 hover:text-red-400 hover:bg-red-500/10' : 'text-[#e5eaff] hover:text-[#2ec8fa] hover:bg-[#2ec8fa22]'
+                    isDeafened ? 'text-red-500 hover:text-red-400 hover:bg-red-500/10' : 'text-[#e8ecff] hover:text-[#2ec8fa] hover:bg-[#2ec8fa22]'
                   }`}
                 >
                   {isDeafened ? <VolumeX size={18} /> : <Headphones size={18} />}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="top" className="bg-[#101320] text-[#e5eaff] border-[#23253a]">
+              <TooltipContent side="top" className="bg-[#12162a] text-[#e8ecff] border-[#262c47]">
                 <p>{isDeafened ? 'Sesi Aç' : 'Sessize Al'}</p>
               </TooltipContent>
             </Tooltip>
             {hasOutputDevices && (
               <button
                 onClick={() => { setOpenDropdown(openDropdown === 'output' ? null : 'output'); setPttPanel(null); }}
-                className={`w-4 h-4 flex items-center justify-center rounded-full transition-all -ml-1.5 ${openDropdown === 'output' ? 'text-[#2ec8fa] bg-[#2ec8fa22]' : 'text-[#7c8dbb] hover:text-[#aab7e7]'}`}
+                aria-label="Hoparlör seç"
+                aria-expanded={openDropdown === 'output'}
+                className={`w-4 h-4 flex items-center justify-center rounded-full transition-all -ml-1.5 ${openDropdown === 'output' ? 'text-[#2ec8fa] bg-[#2ec8fa22]' : 'text-[#9aa7d0] hover:text-[#c3cdee]'}`}
               >
                 <ChevronDown size={10} />
               </button>
@@ -214,7 +220,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                         // PTT açık ama tuş basılı değil: altın/sarı, bekleme hali
                         : 'bg-[#eac07318] border-[#eac073] text-[#eac073] hover:bg-[#eac07328]'
                       // PTT kapalı: soluk, davet edici
-                      : 'bg-[#15182a] border-[#23253a] text-[#7c8dbb] hover:border-[#4dc9fa55] hover:text-[#aab7e7]'
+                      : 'bg-[#0b0e1a] border-[#262c47] text-[#9aa7d0] hover:border-[#2ec8fa55] hover:text-[#c3cdee]'
                   }`}
                 >
                   {/* Mikrofon ikonu */}
@@ -237,10 +243,10 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                   )}
                 </button>
               </TooltipTrigger>
-              <TooltipContent side="top" className="bg-[#101320] text-[#e5eaff] border-[#23253a] max-w-xs text-center">
+              <TooltipContent side="top" className="bg-[#12162a] text-[#e8ecff] border-[#262c47] max-w-xs text-center">
                 {pttEnabled
-                  ? <p>PTT açık · <span className="text-[#eac073] font-mono">{formatKeyCode(pttKey)}</span> tuşuna basılı tut ve konuş.<br /><span className="text-[10px] text-[#7c8dbb]">Kapatmak için tıkla</span></p>
-                  : <p>Bas-Konuş modunu aç<br /><span className="text-[10px] text-[#7c8dbb]">Mikrofon yalnızca tuşa basılıyken çalışır</span></p>
+                  ? <p>PTT açık · <span className="text-[#eac073] font-mono">{formatKeyCode(pttKey)}</span> tuşuna basılı tut ve konuş.<br /><span className="text-[10px] text-[#9aa7d0]">Kapatmak için tıkla</span></p>
+                  : <p>Bas-Konuş modunu aç<br /><span className="text-[10px] text-[#9aa7d0]">Mikrofon yalnızca tuşa basılıyken çalışır</span></p>
                 }
               </TooltipContent>
             </Tooltip>
@@ -250,7 +256,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
 
         {/* ── PTT Tuş Atama Paneli ── */}
         {pttPanel === 'key' && pttEnabled && setPTTKey && (
-          <div className="absolute bottom-full left-0 right-0 mb-2 bg-[#101320] border border-[#eac07344] rounded-xl shadow-2xl p-4 z-50 animate-fadeUp">
+          <div className="absolute bottom-full left-0 right-0 mb-2 bg-[#12162a] border border-[#eac07344] rounded-xl shadow-2xl p-4 z-50 animate-fadeUp">
             {/* Başlık */}
             <div className="flex items-center gap-2 mb-3">
               <div className="w-6 h-6 rounded-lg bg-[#eac07322] flex items-center justify-center">
@@ -260,14 +266,14 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
             </div>
 
             {/* Açıklama */}
-            <p className="text-[10px] text-[#7c8dbb] mb-3 leading-relaxed">
-              Konuşmak için <span className="text-[#aab7e7]">tuşa basılı tut</span>, bırakınca mikrofon kapanır. Aşağıdan tuşu değiştirebilirsin.
+            <p className="text-[10px] text-[#9aa7d0] mb-3 leading-relaxed">
+              Konuşmak için <span className="text-[#c3cdee]">tuşa basılı tut</span>, bırakınca mikrofon kapanır. Aşağıdan tuşu değiştirebilirsin.
             </p>
 
             {/* Mevcut tuş gösterimi */}
             <div className="flex items-center gap-2 mb-3">
-              <span className="text-[10px] text-[#7c8dbb]">Atanmış tuş:</span>
-              <kbd className="px-2 py-0.5 bg-[#1a1f3a] border border-[#4dc9fa44] rounded text-[11px] font-mono text-[#4dc9fa] font-bold">
+              <span className="text-[10px] text-[#9aa7d0]">Atanmış tuş:</span>
+              <kbd className="px-2 py-0.5 bg-[#1a1f3a] border border-[#2ec8fa44] rounded text-[11px] font-mono text-[#2ec8fa] font-bold">
                 {formatKeyCode(pttKey)}
               </kbd>
             </div>
@@ -279,12 +285,12 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                   <span className="w-2 h-2 rounded-full bg-[#eac073] animate-pulse inline-block" />
                   <span className="text-xs text-[#eac073] font-medium">Bir tuşa bas...</span>
                 </div>
-                <p className="text-[10px] text-[#7c8dbb] mt-1">Modifier tuşlar (Ctrl, Alt, Shift) tek başına kabul edilmez</p>
+                <p className="text-[10px] text-[#9aa7d0] mt-1">Modifier tuşlar (Ctrl, Alt, Shift) tek başına kabul edilmez</p>
               </div>
             ) : (
               <button
                 onClick={startListening}
-                className="w-full py-2.5 rounded-lg text-xs text-[#e5eaff] bg-[#15182a] border border-[#23253a] hover:border-[#eac07366] hover:bg-[#eac07308] hover:text-[#eac073] transition-all flex items-center justify-center gap-2"
+                className="w-full py-2.5 rounded-lg text-xs text-[#e8ecff] bg-[#0b0e1a] border border-[#262c47] hover:border-[#eac07366] hover:bg-[#eac07308] hover:text-[#eac073] transition-all flex items-center justify-center gap-2"
               >
                 <Keyboard size={12} />
                 <span>Tuşu Değiştir</span>
@@ -294,7 +300,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
             {/* Panel kapat */}
             <button
               onClick={() => setPttPanel(null)}
-              className="w-full mt-2 py-1.5 rounded-lg text-[10px] text-[#7c8dbb] hover:text-[#aab7e7] transition-colors"
+              className="w-full mt-2 py-1.5 rounded-lg text-[10px] text-[#9aa7d0] hover:text-[#c3cdee] transition-colors"
             >
               Kapat
             </button>
@@ -305,11 +311,11 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
         {pttEnabled && !pttPanel && setPTTKey && (
           <button
             onClick={() => setPttPanel('key')}
-            className="w-full mt-1.5 flex items-center justify-center gap-1.5 py-1 px-2 rounded-lg text-[10px] text-[#7c8dbb] hover:text-[#eac073] hover:bg-[#eac07310] border border-transparent hover:border-[#eac07322] transition-all"
+            className="w-full mt-1.5 flex items-center justify-center gap-1.5 py-1 px-2 rounded-lg text-[10px] text-[#9aa7d0] hover:text-[#eac073] hover:bg-[#eac07310] border border-transparent hover:border-[#eac07322] transition-all"
           >
             <Keyboard size={10} />
             <span>Tuşu değiştir</span>
-            <kbd className="ml-1 px-1.5 py-0 bg-[#1a1f3a] border border-[#4dc9fa33] rounded text-[9px] font-mono text-[#4dc9fa]">
+            <kbd className="ml-1 px-1.5 py-0 bg-[#1a1f3a] border border-[#2ec8fa33] rounded text-[9px] font-mono text-[#2ec8fa]">
               {formatKeyCode(pttKey)}
             </kbd>
           </button>
@@ -317,8 +323,8 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
 
         {/* ── Mikrofon Giriş Cihazı Dropdown ── */}
         {openDropdown === 'mic' && hasInputDevices && (
-          <div className="absolute bottom-full left-0 mb-2 w-64 bg-[#101320] border border-[#23253a] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
-            <p className="text-[10px] text-[#7c8dbb] px-2 py-1 uppercase tracking-wider font-semibold">Giriş Aygıtı</p>
+          <div className="absolute bottom-full left-0 mb-2 w-64 bg-[#12162a] border border-[#262c47] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
+            <p className="text-[10px] text-[#9aa7d0] px-2 py-1 uppercase tracking-wider font-semibold">Giriş Aygıtı</p>
             {audioDevices!.map((d) => (
               <button
                 key={d.deviceId}
@@ -326,7 +332,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                 className={`w-full text-left px-2.5 py-2 rounded-lg text-[11px] transition-all ${
                   d.deviceId === selectedAudioDevice
                     ? 'bg-[#2ec8fa15] text-[#2ec8fa]'
-                    : 'text-[#e5eaff] hover:bg-[#ffffff08]'
+                    : 'text-[#e8ecff] hover:bg-[#ffffff08]'
                 }`}
               >
                 {d.label || `Mikrofon ${d.deviceId.slice(0, 6)}`}
@@ -337,8 +343,8 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
 
         {/* ── Ses Çıkış Cihazı Dropdown ── */}
         {openDropdown === 'output' && hasOutputDevices && (
-          <div className="absolute bottom-full left-0 mb-2 w-64 bg-[#101320] border border-[#23253a] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
-            <p className="text-[10px] text-[#7c8dbb] px-2 py-1 uppercase tracking-wider font-semibold">Çıkış Aygıtı</p>
+          <div className="absolute bottom-full left-0 mb-2 w-64 bg-[#12162a] border border-[#262c47] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
+            <p className="text-[10px] text-[#9aa7d0] px-2 py-1 uppercase tracking-wider font-semibold">Çıkış Aygıtı</p>
             {audioOutputDevices!.map((d) => (
               <button
                 key={d.deviceId}
@@ -346,7 +352,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                 className={`w-full text-left px-2.5 py-2 rounded-lg text-[11px] transition-all ${
                   d.deviceId === selectedOutputDevice
                     ? 'bg-[#2ec8fa15] text-[#2ec8fa]'
-                    : 'text-[#e5eaff] hover:bg-[#ffffff08]'
+                    : 'text-[#e8ecff] hover:bg-[#ffffff08]'
                 }`}
               >
                 {d.label || `Hoparlör ${d.deviceId.slice(0, 6)}`}

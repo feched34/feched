@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { apiRequest } from '../lib/queryClient';
+import { getWebSocketUrl, getServerUrl, getSessionToken } from '@/lib/server-url';
 
 interface SoundControlMessage {
   type: 'play_sound' | 'stop_sound';
@@ -21,6 +22,8 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
   const isConnectingRef = useRef<boolean>(false);
   const retryCountRef = useRef<number>(0);
   const maxRetries = 5;
+  const disposedRef = useRef(false);
+  const reconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Callback'leri ref'te tut - stale closure sorununu çöz
   const onPlaySoundRef = useRef(onPlaySound);
@@ -32,21 +35,11 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
   useEffect(() => { onStateUpdateRef.current = onStateUpdate; }, [onStateUpdate]);
 
   const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN || isConnectingRef.current) return;
+    if (disposedRef.current || wsRef.current?.readyState === WebSocket.OPEN || isConnectingRef.current) return;
 
     isConnectingRef.current = true;
 
-    let wsUrl: string;
-    if (import.meta.env.VITE_SERVER_URL) {
-      wsUrl = import.meta.env.VITE_SERVER_URL.replace('https://', 'wss://').replace('http://', 'ws://');
-    } else if (window.location.hostname === 'feched.onrender.com') {
-      wsUrl = 'wss://feched.onrender.com';
-    } else {
-      wsUrl = window.location.origin.replace('https://', 'wss://').replace('http://', 'ws://');
-    }
-
-    wsUrl += `/ws?token=${Date.now()}`;
-    
+    const wsUrl = getWebSocketUrl(roomId, userId);
     try {
       wsRef.current = new WebSocket(wsUrl);
 
@@ -54,7 +47,7 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
         console.log('🔊 Sound sync WS connected');
         isConnectingRef.current = false;
         retryCountRef.current = 0;
-        
+
         if (wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({ type: 'join_room', roomId }));
         }
@@ -63,23 +56,18 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
       wsRef.current.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          
+
           if (data.type === 'pong') return;
-          
+
           if (data.type === 'soundboard_state_broadcast' && onStateUpdateRef.current) {
             onStateUpdateRef.current(data.state);
             return;
           }
-          
-          if (data.type === 'play_sound' && data.soundId && onPlaySoundRef.current) {
-            onPlaySoundRef.current(data.soundId, data.userId || 'unknown');
-            return;
-          }
-          
+
           if (data.type === 'sound_control') {
-            const message: SoundControlMessage = data;
+            const message: SoundControlMessage = { ...data, type: data.action };
             if (message.userId === userId) return;
-            
+
             switch (message.type) {
               case 'play_sound':
                 onPlaySoundRef.current?.(message.soundId, message.userId);
@@ -100,11 +88,12 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
 
       wsRef.current.onclose = () => {
         isConnectingRef.current = false;
-        
+        if (disposedRef.current) return;
+
         if (retryCountRef.current < maxRetries) {
           retryCountRef.current++;
           const delay = Math.min(1000 * Math.pow(2, retryCountRef.current), 10000);
-          setTimeout(() => {
+          reconnectRef.current = setTimeout(() => {
             if (wsRef.current?.readyState !== WebSocket.OPEN && wsRef.current?.readyState !== WebSocket.CONNECTING) {
               connect();
             }
@@ -133,36 +122,17 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
     }
   }, [roomId, userId]);
 
-  const sendStateUpdate = useCallback((state: any) => {
-    try {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({
-          type: 'soundboard_state_update',
-          roomId,
-          state
-        }));
-      }
-    } catch (error) {
-      console.error('Error sending soundboard state update:', error);
-    }
-  }, [roomId]);
-
-  const uploadSoundFile = useCallback(async (file: File) => {
+  const uploadSoundFile = useCallback(async (file: File, soundId?: string) => {
     try {
       const formData = new FormData();
       formData.append('sound', file);
       formData.append('roomId', roomId);
       formData.append('userId', userId);
+      if (soundId) formData.append('soundId', soundId);
 
-      let serverUrl = '';
-      if (import.meta.env.VITE_SERVER_URL) {
-        serverUrl = import.meta.env.VITE_SERVER_URL;
-      } else if (window.location.hostname === 'feched.onrender.com') {
-        serverUrl = 'https://feched.onrender.com';
-      }
-
-      const response = await fetch(`${serverUrl}/api/sound/upload`, {
+      const response = await fetch(`${getServerUrl()}/api/sound/upload`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${getSessionToken()}` },
         body: formData
       });
 
@@ -178,11 +148,20 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
   }, [roomId, userId]);
 
   useEffect(() => {
+    disposedRef.current = false;
+    retryCountRef.current = 0;
     connect();
-    
+
     return () => {
+      disposedRef.current = true;
+      isConnectingRef.current = false;
+      if (reconnectRef.current) clearTimeout(reconnectRef.current);
       if (wsRef.current) {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onclose = null;
         wsRef.current.close(1000);
+        wsRef.current = null;
       }
     };
   }, [connect]);
@@ -190,7 +169,6 @@ export function useSoundSync({ roomId, userId, onPlaySound, onStopSound, onState
   return {
     sendPlaySoundCommand,
     sendStopSoundCommand,
-    sendStateUpdate,
     uploadSoundFile
   };
 }

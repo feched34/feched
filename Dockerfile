@@ -1,4 +1,4 @@
-FROM node:18-alpine
+FROM node:22-alpine
 
 WORKDIR /app
 
@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package*.json ./
 
 # Install dependencies
-RUN npm ci --only=production
+RUN ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
 
 # Copy source code
 COPY . .
@@ -14,8 +14,10 @@ COPY . .
 # Build the application
 RUN npm run build
 
+ENV NODE_ENV=production
+
 # Expose port
 EXPOSE 5050
 
 # Start the application
-CMD ["npm", "start"] 
+CMD ["npm", "start"]

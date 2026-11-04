@@ -11,7 +11,7 @@ import {
   Track,
   RemoteAudioTrack,
 } from 'livekit-client';
-import { KrispNoiseFilter, isKrispNoiseFilterSupported } from '@livekit/krisp-noise-filter';
+import { playbackLevels, savedVolume, saveVolume, clampVolume } from './volume';
 
 export interface VoiceChatOptions {
   token: string;
@@ -33,6 +33,12 @@ export class VoiceChatService {
   private connectOptions: VoiceChatOptions | null = null;
   private audioContext: AudioContext | null = null;
   private noiseGateStream: MediaStream | null = null;
+  private deafened = false;
+  private unlockAudio: (() => Promise<void>) | null = null;
+  private boostContext: AudioContext | null = null;
+  private boostLimiter: DynamicsCompressorNode | null = null;
+  private boosts: Map<RemoteAudioTrack, { source: MediaStreamAudioSourceNode; gain: GainNode }> = new Map();
+  private outputDeviceId: string | null = null;
 
   constructor() {
     this.room = new Room({
@@ -95,16 +101,19 @@ export class VoiceChatService {
       });
 
       // Audio track auto-attach
-      this.room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+      this.room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         if (track.kind === Track.Kind.Audio) {
+          this.applyVolume(track as RemoteAudioTrack, participant?.identity);
           const element = track.attach();
           element.style.display = 'none';
           document.body.appendChild(element);
+          this.applyVolume(track as RemoteAudioTrack, participant?.identity);
         }
       });
 
       this.room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
         if (track.kind === Track.Kind.Audio) {
+          this.removeBoost(track as RemoteAudioTrack);
           track.detach().forEach(el => el.remove());
         }
       });
@@ -113,6 +122,7 @@ export class VoiceChatService {
       this.room.on(RoomEvent.AudioPlaybackStatusChanged, (status) => {
         if (!status) {
           console.log('Audio playback is blocked by browser. Waiting for user interaction.');
+          if (this.unlockAudio) return;
           const unlockAudio = async () => {
             try {
               await this.room.startAudio();
@@ -123,7 +133,9 @@ export class VoiceChatService {
             document.removeEventListener('click', unlockAudio);
             document.removeEventListener('touchstart', unlockAudio);
             document.removeEventListener('keydown', unlockAudio);
+            this.unlockAudio = null;
           };
+          this.unlockAudio = unlockAudio;
           document.addEventListener('click', unlockAudio);
           document.addEventListener('touchstart', unlockAudio);
           document.addEventListener('keydown', unlockAudio);
@@ -157,10 +169,11 @@ export class VoiceChatService {
               element.style.display = 'none';
               document.body.appendChild(element);
             }
+            this.applyVolume(track as RemoteAudioTrack, participant.identity);
           }
         });
       });
-      
+
       // Try resolving autoplay block immediately if possible
       try {
         await this.room.startAudio();
@@ -175,11 +188,18 @@ export class VoiceChatService {
   }
 
   private removeAllListeners(): void {
+    this.cleanupSpeakingListeners();
+    if (this.unlockAudio) {
+      document.removeEventListener('click', this.unlockAudio);
+      document.removeEventListener('touchstart', this.unlockAudio);
+      document.removeEventListener('keydown', this.unlockAudio);
+      this.unlockAudio = null;
+    }
     this.room.removeAllListeners();
     // Speaking listener'ları temizle
     this.speakingListeners.clear();
   }
-  
+
   async publishAudio(deviceId?: string): Promise<void> {
     try {
       if (!this.localParticipant) {
@@ -207,19 +227,19 @@ export class VoiceChatService {
 
       this.audioTrack = await createLocalAudioTrack(trackOptions);
 
-      // Krisp'i track'e uygula (pipeline değil, doğrudan track processor olarak)
-      if (isKrispNoiseFilterSupported()) {
+      // Krisp yalnızca LiveKit Cloud'da çalışır; kendi sunucumuzda tarayıcının filtresi kullanılır.
+      // Büyük paket olduğu için de sadece gerektiğinde indirilir.
+      if (this.connectOptions?.wsUrl.includes('.livekit.cloud')) {
         try {
-          const krispProcessor = KrispNoiseFilter();
-          await this.audioTrack.setProcessor(krispProcessor);
-          console.log('✅ Krisp aktif');
+          const { KrispNoiseFilter, isKrispNoiseFilterSupported } = await import('@livekit/krisp-noise-filter');
+          if (isKrispNoiseFilterSupported()) {
+            await this.audioTrack.setProcessor(KrispNoiseFilter());
+          }
         } catch (krispError) {
-          console.warn('⚠️ Krisp yüklenemedi, browser filtrelerine devam:', krispError);
+          console.warn('Krisp yüklenemedi, tarayıcı filtresine devam ediliyor:', krispError);
         }
-      } else {
-        console.warn('⚠️ Krisp bu tarayıcıda desteklenmiyor');
       }
-      
+
       await this.localParticipant.publishTrack(this.audioTrack);
     } catch (error) {
       console.error('Failed to publish audio:', error);
@@ -228,20 +248,82 @@ export class VoiceChatService {
   }
 
   async switchAudioDevice(deviceId: string): Promise<void> {
-    // Clean up existing audio pipeline
+    // Restart the published track without creating an unmuted replacement.
     if (this.audioTrack) {
-      // Processor'ı temizle
-      await this.audioTrack.setProcessor(null as any).catch(() => {});
-      this.audioTrack.stop();
-      if (this.localParticipant) {
-        await this.localParticipant.unpublishTrack(this.audioTrack);
-      }
-      this.audioTrack = null;
+      await this.audioTrack.restartTrack({ deviceId });
+      return;
     }
-    this.cleanupAudioPipeline();
-    // Rebuild with new device
     await this.publishAudio(deviceId);
   }
+
+  async switchOutputDevice(deviceId: string): Promise<void> {
+    await this.room.switchActiveDevice('audiooutput', deviceId);
+    this.outputDeviceId = deviceId;
+    await this.applyOutputToBoost();
+  }
+
+  private async applyOutputToBoost(): Promise<void> {
+    const context = this.boostContext as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (context?.setSinkId && this.outputDeviceId) {
+      await context.setSinkId(this.outputDeviceId === 'default' ? '' : this.outputDeviceId).catch(() => {});
+    }
+  }
+
+  private applyVolume(track: RemoteAudioTrack, identity?: string): void {
+    const volume = identity ? savedVolume(identity) : 100;
+    const { element, boost } = playbackLevels(volume, this.deafened);
+    track.setVolume(element);
+    if (boost === null) {
+      this.removeBoost(track);
+    } else {
+      void this.applyBoost(track, boost);
+    }
+  }
+
+  // %100 üstü için sesi kazanç düğümünden geçirir. Tarayıcının yankı engeli bu yolda
+  // çalışmadığından yalnızca gerçekten yükseltilen kişi için kullanılır.
+  private async applyBoost(track: RemoteAudioTrack, boost: number): Promise<void> {
+    const elements = track.attachedElements ?? [];
+    if (!track.mediaStreamTrack || elements.length === 0) return;
+
+    if (!this.boostContext) {
+      this.boostContext = new AudioContext();
+      // Yükseltilmiş ses patlamasın diye tepe seviyeleri sınırlanır.
+      this.boostLimiter = this.boostContext.createDynamicsCompressor();
+      this.boostLimiter.threshold.value = -3;
+      this.boostLimiter.ratio.value = 20;
+      this.boostLimiter.connect(this.boostContext.destination);
+      await this.applyOutputToBoost();
+    }
+
+    let node = this.boosts.get(track);
+    if (!node) {
+      const source = this.boostContext.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+      const gain = this.boostContext.createGain();
+      source.connect(gain);
+      gain.connect(this.boostLimiter!);
+      node = { source, gain };
+      this.boosts.set(track, node);
+    }
+    node.gain.gain.value = boost;
+
+    await this.boostContext.resume().catch(() => {});
+    // Bağlam açılamadıysa (tarayıcı henüz izin vermediyse) sesi tamamen kesmemek için normal öğede kalır.
+    if (this.boostContext.state === 'running' && this.boosts.has(track)) {
+      track.attachedElements.forEach(el => { el.muted = true; });
+    }
+  }
+
+  private removeBoost(track: RemoteAudioTrack): void {
+    const node = this.boosts.get(track);
+    if (!node) return;
+    node.source.disconnect();
+    node.gain.disconnect();
+    this.boosts.delete(track);
+    track.attachedElements.forEach(el => { el.muted = false; });
+  }
+
+
 
   private cleanupAudioPipeline(): void {
     if (this.noiseGateStream) {
@@ -255,14 +337,23 @@ export class VoiceChatService {
   }
 
   async disconnect(): Promise<void> {
+    this.room.remoteParticipants.forEach(participant => {
+      participant.trackPublications.forEach(pub => pub.track?.detach().forEach(el => el.remove()));
+    });
     this.removeAllListeners();
-    
+
     if (this.audioTrack) {
       this.audioTrack.stop();
-      this.localParticipant?.unpublishTrack(this.audioTrack);
+      await this.localParticipant?.unpublishTrack(this.audioTrack);
       this.audioTrack = null;
     }
     this.cleanupAudioPipeline();
+    this.boosts.clear();
+    if (this.boostContext && this.boostContext.state !== 'closed') {
+      this.boostContext.close().catch(() => {});
+    }
+    this.boostContext = null;
+    this.boostLimiter = null;
     await this.room.disconnect();
     this.localParticipant = null;
   }
@@ -283,23 +374,23 @@ export class VoiceChatService {
   }
 
   setAllParticipantsMuted(muted: boolean): void {
+    this.deafened = muted;
     this.room.remoteParticipants.forEach(p => {
       p.trackPublications.forEach((t: RemoteTrackPublication) => {
         if (t.track && t.kind === Track.Kind.Audio) {
-          const audioTrack = t.track as RemoteAudioTrack;
-          audioTrack.setVolume(muted ? 0 : 1);
+          this.applyVolume(t.track as RemoteAudioTrack, p.identity);
         }
       });
     });
   }
 
   setParticipantVolume(participantIdentity: string, volume: number): void {
+    saveVolume(participantIdentity, clampVolume(volume));
     const participant = this.room.getParticipantByIdentity(participantIdentity);
     if (participant && participant instanceof RemoteParticipant) {
       participant.trackPublications.forEach((t: RemoteTrackPublication) => {
         if (t.track && t.kind === Track.Kind.Audio) {
-          const audioTrack = t.track as RemoteAudioTrack;
-          audioTrack.setVolume(volume / 100);
+          this.applyVolume(t.track as RemoteAudioTrack, participantIdentity);
         }
       });
     }
@@ -330,13 +421,13 @@ export class VoiceChatService {
 
   getParticipants(): Array<LocalParticipant | RemoteParticipant> {
     const participants: Array<LocalParticipant | RemoteParticipant> = [];
-    
+
     if (this.localParticipant) {
       participants.push(this.localParticipant);
     } else if (this.room.localParticipant) {
       participants.push(this.room.localParticipant);
     }
-    
+
     participants.push(...Array.from(this.room.remoteParticipants.values()));
     return participants;
   }
@@ -356,7 +447,7 @@ export class VoiceChatService {
       await navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
         stream.getTracks().forEach(t => t.stop());
       });
-      
+
       const devices = await navigator.mediaDevices.enumerateDevices();
       return devices.filter(d => d.kind === 'audioinput');
     } catch (error) {

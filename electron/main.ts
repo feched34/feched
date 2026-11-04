@@ -31,6 +31,7 @@ function startServer(): Promise<void> {
       env: {
         ...process.env,
         NODE_ENV: 'production',
+        ELECTRON_RUN_AS_NODE: '1',
         PORT: String(SERVER_PORT),
       },
       cwd: rootDir,
@@ -73,7 +74,7 @@ function createWindow(): void {
     icon: path.join(__dirname, '..', 'client', 'public', 'logo.png'),
     backgroundColor: '#0d0f1e',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: true,
@@ -89,7 +90,7 @@ function createWindow(): void {
 
   // Dış linkleri tarayıcıda aç
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -132,7 +133,7 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   // Sunucuyu durdur
-  if (serverProcess) {
+  if (serverProcess && process.platform !== 'darwin') {
     serverProcess.kill();
     serverProcess = null;
   }

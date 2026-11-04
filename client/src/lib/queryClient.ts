@@ -1,4 +1,5 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import { getServerUrl, getSessionToken } from './server-url';
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
@@ -8,17 +9,12 @@ async function throwIfResNotOk(res: Response) {
 }
 
 // Server URL'yi environment variable'dan al, yoksa mevcut origin'i kullan
-const SERVER_URL = import.meta.env.VITE_SERVER_URL || window.location.origin;
+const SERVER_URL = getServerUrl();
 
-// Debug için URL'yi yazdır
-console.log('Environment:', {
-  MODE: import.meta.env.MODE,
-  PROD: import.meta.env.PROD,
-  VITE_SERVER_URL: import.meta.env.VITE_SERVER_URL,
-  SERVER_URL: SERVER_URL,
-  hostname: window.location.hostname,
-  origin: window.location.origin
-});
+function authHeaders(): Record<string, string> {
+  const token = getSessionToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 export async function apiRequest(
   method: string,
@@ -27,13 +23,10 @@ export async function apiRequest(
 ): Promise<Response> {
   // URL'yi server adresi ile birleştir
   const fullUrl = url.startsWith('http') ? url : `${SERVER_URL}${url}`;
-  
-  // Debug için URL'yi yazdır
-  console.log('API Request:', { method, url, fullUrl, SERVER_URL });
-  
+
   const res = await fetch(fullUrl, {
     method,
-    headers: data ? { "Content-Type": "application/json" } : {},
+    headers: { ...authHeaders(), ...(data ? { "Content-Type": "application/json" } : {}) },
     body: data ? JSON.stringify(data) : undefined,
     credentials: "include",
   });
@@ -48,11 +41,12 @@ export const getQueryFn: <T>(options: {
 }) => QueryFunction<T> =
   ({ on401: unauthorizedBehavior }) =>
   async ({ queryKey }) => {
-    const fullUrl = (queryKey[0] as string).startsWith('http') 
-      ? queryKey[0] as string 
+    const fullUrl = (queryKey[0] as string).startsWith('http')
+      ? queryKey[0] as string
       : `${SERVER_URL}${queryKey[0] as string}`;
-      
+
     const res = await fetch(fullUrl, {
+      headers: authHeaders(),
       credentials: "include",
     });
 

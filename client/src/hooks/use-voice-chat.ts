@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { VoiceChatService } from '@/lib/livekit';
 import { apiRequest } from '@/lib/queryClient';
+import { setSessionToken } from '@/lib/server-url';
+import { toast } from '@/hooks/use-toast';
 import type { LiveKitTokenResponse } from '@shared/schema';
 import { RemoteParticipant, LocalParticipant } from 'livekit-client';
 
@@ -25,6 +27,27 @@ export interface VoiceChatState {
   audioOutputDevices: MediaDeviceInfo[];
   selectedAudioDevice: string;
   selectedOutputDevice: string;
+}
+
+// Tarayıcı ve sunucu hatalarını kullanıcının anlayacağı dile çevirir.
+export function describeConnectionError(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  const serverMessage = message.match(/^\d+:\s*(\{.*\})$/s)?.[1];
+  if (serverMessage) {
+    try {
+      const parsed = JSON.parse(serverMessage).message;
+      if (typeof parsed === 'string' && !/temporarily unavailable/i.test(parsed)) return parsed;
+    } catch { /* Genel mesaja düş. */ }
+  }
+  if (/^503:/.test(message)) return 'Ses sunucusu şu an ayarlı değil. Biraz sonra tekrar dene.';
+  if (/^429:/.test(message)) return 'Çok fazla deneme yapıldı. Bir dakika bekleyip tekrar dene.';
+  if (/quota|limit|exceeded/i.test(message)) return 'Ses sunucusunun kullanım kotası dolmuş olabilir.';
+  if (/signal connection|failed to fetch|networkerror|load failed/i.test(message)) return 'Ses sunucusuna ulaşılamadı. İnternetini kontrol edip tekrar dene.';
+  return 'Bağlantı kurulamadı. Lütfen tekrar dene.';
+}
+
+function isMicrophoneError(error: unknown): boolean {
+  return error instanceof Error && ['NotAllowedError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError', 'SecurityError'].includes(error.name);
 }
 
 export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceChatOptions) {
@@ -66,6 +89,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
   }, []);
 
   const startDurationTimer = useCallback(() => {
+    if (durationIntervalRef.current) return;
     startTimeRef.current = new Date();
     durationIntervalRef.current = setInterval(() => {
       if (startTimeRef.current) {
@@ -107,12 +131,13 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
 
   const connect = useCallback(async () => {
     if (state.isConnecting || state.isConnected) return;
-    
+
     setState(prev => ({ ...prev, isConnecting: true, connectionError: null }));
 
     try {
       const response = await apiRequest('POST', '/api/auth', { nickname, roomName });
-      const { token, wsUrl }: LiveKitTokenResponse = await response.json();
+      const { token, wsUrl, sessionToken }: LiveKitTokenResponse = await response.json();
+      setSessionToken(sessionToken);
 
       voiceChatRef.current = new VoiceChatService();
 
@@ -124,6 +149,11 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
         onConnectionStateChanged: (connectionState) => {
           const isConnected = connectionState === 'connected';
           setState(prev => ({ ...prev, isConnected }));
+          if (connectionState === 'disconnected') {
+            stopDurationTimer();
+            // Bilinçli çıkışta dinleyiciler önce kaldırıldığı için buraya yalnızca kopmada gelinir.
+            setState(prev => ({ ...prev, isReconnecting: false, participants: [], connectionError: 'Ses bağlantısı koptu. Tekrar bağlanabilirsin.' }));
+          }
           if (isConnected) {
             startDurationTimer();
             updateParticipants();
@@ -141,32 +171,42 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
           updateParticipants();
         },
         onError: (error) => {
-          setState(prev => ({ ...prev, connectionError: `Bağlantı hatası: ${error.message}`, isConnecting: false }));
+          setState(prev => ({ ...prev, connectionError: describeConnectionError(error), isConnecting: false }));
         },
       });
 
       if (voiceChatRef.current) {
-        await voiceChatRef.current.publishAudio(state.selectedAudioDevice || undefined);
+        try {
+          await voiceChatRef.current.publishAudio(state.selectedAudioDevice || undefined);
+        } catch (error) {
+          // Mikrofon yoksa da odaya girilebilsin; dinleyip yazışabilir.
+          if (!isMicrophoneError(error)) throw error;
+          toast({
+            title: 'Mikrofon kullanılamıyor',
+            description: 'Odaya dinleyici olarak girdin. Konuşmak için tarayıcıdan mikrofon izni verip yeniden gir.',
+            variant: 'destructive',
+          });
+        }
         updateParticipants();
       }
 
       // Ses cihazlarını yükle
       await loadAudioDevices();
 
-      setState(prev => ({ 
-        ...prev, 
-        isConnecting: false, 
-        isMuted: voiceChatRef.current?.isMuted() || false,
+      setState(prev => ({
+        ...prev,
+        isConnecting: false,
+        isMuted: voiceChatRef.current?.isMuted() ?? false,
       }));
 
     } catch (error) {
-      let errorMessage = 'Bağlantı başarısız';
-      if (error instanceof Error) {
-        errorMessage = error.message;
-      }
-      setState(prev => ({ ...prev, isConnecting: false, connectionError: errorMessage }));
+      await voiceChatRef.current?.disconnect().catch(console.error);
+      voiceChatRef.current = null;
+      stopDurationTimer();
+      setSessionToken('');
+      setState(prev => ({ ...prev, isConnecting: false, isConnected: false, isReconnecting: false, participants: [], connectionError: describeConnectionError(error) }));
     }
-  }, [nickname, roomName, state.isConnecting, state.isConnected, state.selectedAudioDevice, updateParticipants, startDurationTimer, loadAudioDevices]);
+  }, [nickname, roomName, state.isConnecting, state.isConnected, state.selectedAudioDevice, updateParticipants, startDurationTimer, stopDurationTimer, loadAudioDevices]);
 
   const disconnect = useCallback(async () => {
     if (voiceChatRef.current) {
@@ -179,19 +219,24 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     }
 
     stopDurationTimer();
-    
-    setState(prev => ({ 
-      ...prev, 
-      isConnected: false, 
+    setSessionToken('');
+
+    setState(prev => ({
+      ...prev,
+      isConnected: false,
       isConnecting: false,
       isReconnecting: false,
+      isMuted: false,
+      isDeafened: false,
+      isPTTActive: false,
+      pttEnabled: false,
       participants: [],
-      connectionError: null 
+      connectionError: null
     }));
   }, [stopDurationTimer]);
 
   const toggleMute = useCallback(async () => {
-    if (!voiceChatRef.current) return;
+    if (!voiceChatRef.current || state.isDeafened || state.pttEnabled) return;
 
     try {
       const newMutedState = !voiceChatRef.current.isMuted();
@@ -200,7 +245,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     } catch (error) {
       console.error('Error toggling mute:', error);
     }
-  }, []);
+  }, [state.isDeafened, state.pttEnabled]);
 
   const toggleDeafen = useCallback(async () => {
     if (!voiceChatRef.current) return;
@@ -208,7 +253,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     try {
       const newDeafenedState = !state.isDeafened;
       voiceChatRef.current.setAllParticipantsMuted(newDeafenedState);
-      
+
       if (newDeafenedState) {
         await voiceChatRef.current.setMicrophoneEnabled(false);
         setState(prev => ({ ...prev, isMuted: true, isDeafened: true }));
@@ -221,22 +266,25 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
   }, [state.isDeafened]);
 
   // Push-to-Talk
-  const togglePTT = useCallback(() => {
-    setState(prev => {
-      const newPTTEnabled = !prev.pttEnabled;
-      // PTT açıldığında mikrofonu kapat, kullanıcı tuşa basınca açılacak
-      if (newPTTEnabled && voiceChatRef.current) {
-        voiceChatRef.current.setMicrophoneEnabled(false);
-      }
-      return { ...prev, pttEnabled: newPTTEnabled, isMuted: newPTTEnabled };
-    });
-  }, []);
+  const togglePTT = useCallback(async () => {
+    const pttEnabled = !state.pttEnabled;
+    const muted = pttEnabled || state.isDeafened;
+    try {
+      await voiceChatRef.current?.setMicrophoneEnabled(!muted);
+      isPTTKeyDownRef.current = false;
+      setState(prev => ({ ...prev, pttEnabled, isMuted: muted, isPTTActive: false }));
+    } catch (error) {
+      console.error('Error toggling push-to-talk:', error);
+    }
+  }, [state.pttEnabled, state.isDeafened]);
 
   // PTT tuş dinleyicileri
   useEffect(() => {
     if (!state.pttEnabled || !state.isConnected) return;
 
     const handleKeyDown = async (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (state.isDeafened || target?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (e.code === pttKeyRef.current && !isPTTKeyDownRef.current) {
         e.preventDefault();
         isPTTKeyDownRef.current = true;
@@ -272,27 +320,30 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
 
     document.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('keyup', handleKeyUp, true);
-    
+
     // Pencere odağı kaybı — alt+tab, başka uygulama vb.
     window.addEventListener('blur', releasePTT);
     // Sekme gizlenince (minimize, sekme değiştirme)
-    document.addEventListener('visibilitychange', () => {
+    const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') releasePTT();
-    });
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('blur', releasePTT);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      void releasePTT();
     };
-  }, [state.pttEnabled, state.isConnected]);
+  }, [state.pttEnabled, state.isConnected, state.isDeafened]);
 
   // Ses cihazı değiştirme
   const switchAudioDevice = useCallback(async (deviceId: string) => {
-    setState(prev => ({ ...prev, selectedAudioDevice: deviceId }));
     if (voiceChatRef.current) {
       try {
         await voiceChatRef.current.switchAudioDevice(deviceId);
+        setState(prev => ({ ...prev, selectedAudioDevice: deviceId }));
       } catch (error) {
         console.error('Error switching audio device:', error);
       }
@@ -301,16 +352,9 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
 
   // Çıkış cihazı değiştirme
   const switchOutputDevice = useCallback(async (deviceId: string) => {
-    setState(prev => ({ ...prev, selectedOutputDevice: deviceId }));
-    // TODO: LiveKit Room.switchActiveDevice ile entegre edilebilir
-    // Şimdilik tüm audio element'lerin sinkId'sini değiştir
     try {
-      const audioElements = document.querySelectorAll('audio');
-      audioElements.forEach((el: any) => {
-        if (el.setSinkId) {
-          el.setSinkId(deviceId);
-        }
-      });
+      await voiceChatRef.current?.switchOutputDevice(deviceId);
+      setState(prev => ({ ...prev, selectedOutputDevice: deviceId }));
     } catch (error) {
       console.error('Error switching output device:', error);
     }

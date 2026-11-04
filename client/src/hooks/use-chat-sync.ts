@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { apiRequest } from '@/lib/queryClient';
+import { getWebSocketUrl } from '@/lib/server-url';
 
 interface ChatMessage {
   id: string;
@@ -8,42 +10,23 @@ interface ChatMessage {
     avatar: string;
   };
   content: string;
-  time: string;
-  type: 'text' | 'image' | 'video';
-  mediaUrl?: string;
-  emojis?: { emoji: string; count: number; users: string[] }[];
+  createdAt: string;
+  type: 'text';
 }
 
 interface UseChatSyncOptions {
   roomId: string;
   userId: string;
   userName: string;
-  userAvatar?: string;
   onMessageReceived: (message: ChatMessage) => void;
   onHistoryReceived?: (messages: ChatMessage[]) => void;
 }
 
-function getWsUrl(roomId: string, userId: string): string {
-  let base: string;
-  if (import.meta.env.VITE_SERVER_URL) {
-    // HTTP URL'sini WS'e çevir
-    base = import.meta.env.VITE_SERVER_URL
-      .replace(/^https:\/\//, 'wss://')
-      .replace(/^http:\/\//, 'ws://');
-  } else if (window.location.hostname === 'feched.onrender.com') {
-    base = 'wss://feched.onrender.com';
-  } else {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    base = `${protocol}//${window.location.host}`;
-  }
-  return `${base}/ws?roomId=${encodeURIComponent(roomId)}&userId=${encodeURIComponent(userId)}&type=chat`;
-}
 
 export function useChatSync({
   roomId,
   userId,
   userName,
-  userAvatar,
   onMessageReceived,
   onHistoryReceived,
 }: UseChatSyncOptions) {
@@ -69,8 +52,7 @@ export function useChatSync({
       wsRef.current = null;
     }
 
-    const wsUrl = getWsUrl(roomId, userId);
-    console.log('💬 Chat WS connecting:', wsUrl);
+    const wsUrl = getWebSocketUrl(roomId, userId);
 
     let ws: WebSocket;
     try {
@@ -130,39 +112,15 @@ export function useChatSync({
   }, [roomId, userId, userName]);
 
   const sendMessage = useCallback(async (content: string) => {
-    // Önce WebSocket üzerinden dene (anlık)
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: 'chat_message',
-        roomId,
-        userId,
-        userName,
-        userAvatar,
-        message: content,
-      }));
-      return;
-    }
+    const response = await apiRequest('POST', `/api/chat/${encodeURIComponent(roomId)}/messages`, {
+      content,
+    });
+    const result = await response.json();
+    // A disconnected sender still sees the acknowledged message.
+    if (result.chatMessage) onMessageRef.current(result.chatMessage);
+  }, [roomId]);
 
-    // Fallback: HTTP POST
-    try {
-      let serverUrl: string;
-      if (import.meta.env.VITE_SERVER_URL) {
-        serverUrl = import.meta.env.VITE_SERVER_URL;
-      } else if (window.location.hostname === 'feched.onrender.com') {
-        serverUrl = 'https://feched.onrender.com';
-      } else {
-        serverUrl = window.location.origin;
-      }
 
-      await fetch(`${serverUrl}/api/chat/${roomId}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roomId, userId, userName, userAvatar, content, messageType: 'text' }),
-      });
-    } catch (err) {
-      console.error('💬 Failed to send message via HTTP fallback:', err);
-    }
-  }, [roomId, userId, userName, userAvatar]);
 
   useEffect(() => {
     isUnmountedRef.current = false;

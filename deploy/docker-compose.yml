@@ -1,0 +1,49 @@
+# Goccord + kendi LiveKit ses sunucumuz + otomatik HTTPS (Caddy).
+# Değerler aynı klasördeki .env dosyasından gelir; setup.sh onu üretir.
+services:
+  app:
+    build:
+      context: ..
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5050:5050"
+    environment:
+      NODE_ENV: production
+      PORT: "5050"
+      TRUST_PROXY: "1"
+      SESSION_SECRET: ${SESSION_SECRET}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      LIVEKIT_WS_URL: wss://${LIVEKIT_DOMAIN}
+      ALLOWED_ORIGINS: https://${APP_DOMAIN}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+
+  # WebRTC gerçek IP ve UDP ister; bu yüzden sunucunun ağında doğrudan çalışır.
+  livekit:
+    image: livekit/livekit-server:v1.13
+    restart: unless-stopped
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+      LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

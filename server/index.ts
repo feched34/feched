@@ -1,39 +1,29 @@
 import "dotenv/config";
 import express, { type Request, Response, NextFunction } from "express";
-import rateLimit from "express-rate-limit";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
+import { isAllowedOrigin, securityHeaders } from "./security";
 
 const app = express();
+app.disable('x-powered-by');
+// Render terminates TLS at one reverse proxy. Keep rate limits per client IP.
+const trustedProxies = parseInt(process.env.TRUST_PROXY || (process.env.RENDER ? '1' : '0'));
+if (trustedProxies > 0) app.set('trust proxy', trustedProxies);
+
+app.use(securityHeaders());
 
 // CORS middleware for production
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  
-  // İzin verilen domain'ler
-  const allowedOrigins = [
-    'https://feched.onrender.com',
-    'https://voicecommunity.onrender.com',
-    'http://localhost:3000',
-    'http://localhost:5050',
-    'http://localhost:5173', // Vite dev server
-    'http://127.0.0.1:5050',
-    'http://127.0.0.1:5173'
-  ];
-  
-  // Eğer origin varsa ve izin verilen listedeyse
-  if (origin && allowedOrigins.includes(origin)) {
+
+  res.vary('Origin');
+  if (origin && isAllowedOrigin(origin)) {
     res.header('Access-Control-Allow-Origin', origin);
-  } else if (!origin) {
-    // Origin yoksa (Postman gibi araçlar için)
-    res.header('Access-Control-Allow-Origin', '*');
+    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
-  
-  // Credentials için gerekli
-  res.header('Access-Control-Allow-Credentials', 'true');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control');
-  
+
   if (req.method === 'OPTIONS') {
     res.sendStatus(200);
   } else {
@@ -41,47 +31,19 @@ app.use((req, res, next) => {
   }
 });
 
-app.use(express.json());
+// Playlist kuyruğu (200 şarkı) varsayılan 100 KB sınırını aşabilir.
+app.use(express.json({ limit: '256kb' }));
 app.use(express.urlencoded({ extended: false }));
 
-// Rate limiters
-const authLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 dakika
-  max: 15,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { message: 'Çok fazla istek, lütfen bir dakika bekle.' },
-});
-
-const youtubeLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 dakika
-  max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { message: 'Çok fazla arama isteği, lütfen bekle.' },
-});
-
-app.use('/api/auth', authLimiter);
-app.use('/api/youtube/search', youtubeLimiter);
 
 app.use((req, res, next) => {
   const start = Date.now();
   const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined = undefined;
-
-  const originalResJson = res.json;
-  res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson.apply(res, [bodyJson, ...args]);
-  };
 
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
 
       if (logLine.length > 80) {
         logLine = logLine.slice(0, 79) + "…";
@@ -97,12 +59,8 @@ app.use((req, res, next) => {
 (async () => {
   const server = await registerRoutes(app);
 
-  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    res.status(status).json({ message });
-    throw err;
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ message: 'API endpoint not found' });
   });
 
   // importantly only setup vite in development and after
@@ -114,9 +72,17 @@ app.use((req, res, next) => {
     serveStatic(app);
   }
 
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const status = err.status || err.statusCode || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
+    console.error('Request failed:', err.message);
+    res.status(status).json({ message: status >= 500 ? 'Internal Server Error' : err.message });
+  });
+
   // Render'da port 10000 kullan, development'ta 5050
   const port = parseInt(process.env.PORT || '5050');
   server.listen(port, "0.0.0.0", () => {
-    log(`serving on port ${port}`);
+    const address = server.address();
+    log(`serving on port ${typeof address === 'object' && address ? address.port : port}`);
   });
 })();

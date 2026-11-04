@@ -1,21 +1,18 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo, memo } from 'react';
-import { Card } from '../ui/card';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Slider } from '../ui/slider';
-import { Badge } from '../ui/badge';
-import { ScrollArea } from '../ui/scroll-area';
 import { toast } from '../../hooks/use-toast';
 import { useMusicSync } from '../../hooks/use-music-sync';
-import { 
-  Play, 
-  Pause, 
-  SkipBack, 
-  SkipForward, 
-  Volume2, 
-  Shuffle, 
-  Repeat, 
-  Repeat1, 
+import {
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  Shuffle,
+  Repeat,
+  Repeat1,
   Search,
   Loader2,
   Music,
@@ -23,6 +20,9 @@ import {
   Plus
 } from 'lucide-react';
 import { apiRequest } from '../../lib/queryClient';
+import { looksLikeUrl, parseYouTubeLink } from '@shared/youtube-link';
+
+const MAX_QUEUE_SONGS = 500;
 
 // YouTube Iframe API yükleyici - komponentin dışında tanımla
 const loadYouTubeIframeAPI = () => {
@@ -66,9 +66,12 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
   const [isShuffled, setIsShuffled] = useState(false);
   const playerRef = useRef<any>(null);
   const ytPlayer = useRef<any>(null);
+  const currentSongRef = useRef(currentSong);
+  currentSongRef.current = currentSong;
+  const songEndRef = useRef<() => void>(() => {});
 
   // Müzik senkronizasyonu
-  const { sendPlayCommand, sendPauseCommand, sendAddToQueueCommand, sendShuffleCommand, sendRepeatCommand, sendStateUpdate, sendVideoStateUpdate } = useMusicSync({
+  const { sendPlayCommand, sendPauseCommand, sendAddToQueueCommand, sendAddBatchToQueueCommand, sendShuffleCommand, sendRepeatCommand, sendStateUpdate, sendVideoStateUpdate } = useMusicSync({
     roomId: roomId || 'default-room',
     userId: userId || 'anonymous',
     onPlay: (videoId, userId, currentTime) => {
@@ -102,10 +105,23 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       console.log(`Remote add to queue from ${senderId}:`, song);
       // Kendi gönderdiğimiz mesajları işleme
       if (senderId === (userId || 'anonymous')) return;
-      addSong(song);
+      setQueue(prev => prev.some(item => item.id === song.id) ? prev : [...prev, song]);
+      setCurrentSong(prev => prev || song);
       toast({
         title: "Şarkı eklendi",
         description: `${song.title} - ${senderId} tarafından eklendi`,
+      });
+    },
+    onAddBatchToQueue: (songs, senderId) => {
+      if (senderId === (userId || 'anonymous')) return;
+      setQueue(prev => {
+        const known = new Set(prev.map(item => item.id));
+        return [...prev, ...songs.filter(song => !known.has(song.id))];
+      });
+      setCurrentSong(prev => prev || songs[0]);
+      toast({
+        title: "Playlist eklendi",
+        description: `${songs.length} şarkı - ${senderId} tarafından eklendi`,
       });
     },
     onShuffle: (isShuffled, senderId) => {
@@ -123,10 +139,10 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     onStateUpdate: (state) => {
       console.log('Received music state update:', state);
       // State'i güncelle — queue geliyorsa her zaman uygula (yeni katılan kullanıcılar için)
-      if (state.queue && state.queue.length > 0) {
+      if (Array.isArray(state.queue)) {
         setQueue(state.queue);
       }
-      if (state.currentSong && (!currentSong || state.currentSong.id !== currentSong.id)) {
+      if ('currentSong' in state && state.currentSong?.id !== currentSong?.id) {
         setCurrentSong(state.currentSong);
       }
       if (state.isPlaying !== undefined && state.isPlaying !== isPlaying) {
@@ -141,7 +157,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     },
     onVideoStateUpdate: (videoState) => {
       console.log('🎬 Received video state update:', videoState);
-      
+
       // Video state'ini zorla güncelle
       if (videoState.currentVideoId && videoState.currentVideoId !== currentSong?.video_id) {
         const song = queue.find(s => s.video_id === videoState.currentVideoId);
@@ -149,7 +165,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
           setCurrentSong(song);
         }
       }
-      
+
       // Video durumunu zorla güncelle
       if (ytPlayer.current && isReady) {
         if (videoState.isPlaying) {
@@ -159,12 +175,12 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
           ytPlayer.current.pauseVideo();
           setIsPlaying(false);
         }
-        
+
         // Video zamanını senkronize et
         if (videoState.currentTime > 0) {
           const currentPlayerTime = ytPlayer.current.getCurrentTime();
           const timeDifference = Math.abs(currentPlayerTime - videoState.currentTime);
-          
+
           // Eğer zaman farkı 2 saniyeden fazlaysa senkronize et
           if (timeDifference > 2) {
             console.log(`🎬 Syncing video time from ${currentPlayerTime} to ${videoState.currentTime}`);
@@ -178,7 +194,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
   // YouTube player'ı başlat - useCallback ile optimize et
   const initializePlayer = useCallback(async () => {
     if (ytPlayer.current) return;
-    
+
     try {
       const YT = await loadYouTubeIframeAPI();
       ytPlayer.current = new YT.Player(playerRef.current, {
@@ -205,7 +221,8 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
           },
           onStateChange: (e: any) => {
             console.log('YouTube player state changed:', e.data);
-            if (e.data === YT.PlayerState.ENDED) handleSongEnd();
+            const currentSong = currentSongRef.current;
+            if (e.data === YT.PlayerState.ENDED) songEndRef.current();
             if (e.data === YT.PlayerState.PLAYING) {
               setIsPlaying(true);
               // Video state güncellemesi gönder
@@ -238,6 +255,13 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
           },
           onError: (e: any) => {
             console.error('YouTube player error:', e.data);
+            // Silinmiş veya gömülmesi kapalı şarkıda playlist durmasın, sıradakine geçsin.
+            toast({
+              title: "Şarkı açılamadı, atlanıyor",
+              description: currentSongRef.current?.title,
+              variant: "destructive",
+            });
+            songEndRef.current();
           }
         },
       });
@@ -293,7 +317,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
           console.error('Error setting volume:', error);
         }
       }, 100);
-      
+
       return () => clearTimeout(timeoutId);
     }
   }, [volume, isReady]);
@@ -321,9 +345,10 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       ytPlayer.current.playVideo();
       return;
     }
-    if (isShuffled) {
+    if (isShuffled && queue.length > 0) {
       const nextIndex = Math.floor(Math.random() * queue.length);
       setCurrentSong(queue[nextIndex]);
+      return;
     }
     const idx = queue.findIndex(s => s.id === currentSong?.id);
     if (idx === -1) return;
@@ -338,6 +363,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       setCurrentSong(null);
     }
   }, [repeatMode, currentSong, queue, isShuffled]);
+  songEndRef.current = handleSongEnd;
 
   // Oynat/duraklat - useCallback ile optimize et
   const togglePlayPause = useCallback(() => {
@@ -345,13 +371,13 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       console.log('Cannot toggle play/pause:', { currentSong: !!currentSong, isReady, player: !!ytPlayer.current });
       return;
     }
-    
+
     try {
       const newIsPlaying = !isPlaying;
       const currentTime = ytPlayer.current.getCurrentTime();
-      
+
       setIsPlaying(newIsPlaying);
-      
+
       if (isPlaying) {
         console.log('🎬 Pausing video at time:', currentTime);
         ytPlayer.current.pauseVideo();
@@ -412,7 +438,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     if (!currentSong) return;
     const idx = queue.findIndex(s => s.id === currentSong.id);
     let nextSong: Song | null = null;
-    
+
     if (isShuffled) {
         const nextIndex = Math.floor(Math.random() * queue.length);
         nextSong = queue[nextIndex];
@@ -421,7 +447,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     } else if (repeatMode === 'all') {
         nextSong = queue[0];
     }
-    
+
     if (nextSong) {
       setCurrentSong(nextSong);
       // Senkronizasyon için play komutu gönder
@@ -444,13 +470,13 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     if (!currentSong) return;
     const idx = queue.findIndex(s => s.id === currentSong.id);
     let prevSong: Song | null = null;
-    
+
     if (idx > 0) {
       prevSong = queue[idx - 1];
     } else if (repeatMode === 'all') {
         prevSong = queue[queue.length - 1];
     }
-    
+
     if (prevSong) {
       setCurrentSong(prevSong);
       // Senkronizasyon için play komutu gönder
@@ -475,7 +501,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     const newQueue = [...queue, { ...song, queue_position: queue.length }];
     setQueue(newQueue);
     if (!currentSong) setCurrentSong(song);
-    
+
     // Senkronizasyon için kuyruk ekleme komutu gönder
     if (roomId && userId) {
       sendAddToQueueCommand(song);
@@ -490,6 +516,86 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     }
   }, [queue, currentSong, roomId, userId, sendAddToQueueCommand, sendStateUpdate, isPlaying, repeatMode, isShuffled]);
 
+  // Linkten gelen şarkıları kuyruğa ekle; startPlaying ise ilkini hemen başlat
+  const addSongs = useCallback(async (songs: Song[], startPlaying: boolean) => {
+    const known = new Set(queue.map(s => s.id));
+    const fresh = songs
+      .filter(s => !known.has(s.id))
+      .slice(0, Math.max(0, MAX_QUEUE_SONGS - queue.length))
+      .map((song, index) => ({ ...song, queue_position: queue.length + index }));
+    const newQueue = [...queue, ...fresh];
+    const startSong = startPlaying ? newQueue.find(s => s.id === songs[0]?.id) ?? null : null;
+    const newCurrentSong = startSong || currentSong || fresh[0] || null;
+
+    setQueue(newQueue);
+    setCurrentSong(newCurrentSong);
+    if (startSong) {
+      setIsPlaying(true);
+      // Aynı video duraklatılmışsa video_id değişmez, oynatma efekti tetiklenmez
+      if (startSong.id === currentSong?.id && ytPlayer.current && isReady) ytPlayer.current.playVideo();
+    }
+
+    if (roomId && userId) {
+      sendStateUpdate({
+        queue: newQueue,
+        currentSong: newCurrentSong,
+        isPlaying: startSong ? true : isPlaying,
+        repeatMode,
+        isShuffled
+      });
+      // Play komutu diğerlerine şarkıdan sonra ulaşmalı, yoksa kuyrukta bulamazlar
+      if (fresh.length === 1) await sendAddToQueueCommand(fresh[0]);
+      else if (fresh.length > 1) await sendAddBatchToQueueCommand(fresh);
+      if (startSong) sendPlayCommand(startSong.video_id || startSong.id);
+    }
+    return fresh.length;
+  }, [queue, currentSong, isReady, roomId, userId, sendStateUpdate, sendAddToQueueCommand, sendAddBatchToQueueCommand, sendPlayCommand, isPlaying, repeatMode, isShuffled]);
+
+  // YouTube video veya playlist linkini çöz ve kuyruğa ekle
+  const addFromLink = useCallback(async (input: string) => {
+    if (!parseYouTubeLink(input)) {
+      toast({
+        title: "Link desteklenmiyor",
+        description: "Şimdilik yalnızca YouTube video ve playlist linkleri çalınabiliyor.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const response = await apiRequest('GET', `/api/youtube/resolve?url=${encodeURIComponent(input)}`);
+      const data = await response.json();
+      const added = await addSongs(data.songs, !isPlaying);
+      setSearch('');
+
+      if (data.kind === 'playlist') {
+        toast({
+          title: added > 0 ? "Playlist eklendi" : "Playlist zaten kuyrukta",
+          description: `${data.title}: ${added} şarkı eklendi${data.truncated ? ` (listenin ilk ${data.songs.length} şarkısı alındı)` : ''}`,
+        });
+      } else {
+        toast({
+          title: added > 0 ? "Şarkı eklendi" : "Şarkı zaten kuyrukta",
+          description: `${data.songs[0].title} - ${data.songs[0].artist}`,
+        });
+      }
+    } catch (error: any) {
+      console.error('YouTube link error:', error);
+      let description = "Link açılamadı";
+      try {
+        description = JSON.parse(String(error?.message).replace(/^\d+:\s*/, '')).message || description;
+      } catch { /* Sunucu JSON dönmediyse genel mesajı göster */ }
+      toast({
+        title: "Link hatası",
+        description,
+        variant: "destructive",
+      });
+    } finally {
+      setIsSearching(false);
+    }
+  }, [addSongs, isPlaying]);
+
   // Kuyruktan şarkı sil - useCallback ile optimize et
   const removeSong = useCallback((id: string) => {
     const songToRemove = queue.find(s => s.id === id);
@@ -497,7 +603,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
 
     const newQueue = queue.filter(s => s.id !== id);
     setQueue(newQueue);
-    
+
     let newCurrentSong = currentSong;
     let newIsPlaying = isPlaying;
 
@@ -505,7 +611,7 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       const nextSongInQueue = newQueue.find(s => s.queue_position > songToRemove.queue_position);
       newCurrentSong = nextSongInQueue || newQueue[0] || null;
       setCurrentSong(newCurrentSong);
-      
+
       if (!newCurrentSong) {
         newIsPlaying = false;
         setIsPlaying(false);
@@ -540,15 +646,28 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
     }
   }, [queue, currentSong, roomId, userId, sendStateUpdate, isPlaying, repeatMode, isShuffled, isReady, sendPauseCommand, sendPlayCommand, sendVideoStateUpdate]);
 
+  // Tüm kuyruğu temizle ve çalmayı durdur
+  const clearQueue = useCallback(() => {
+    setQueue([]);
+    setCurrentSong(null);
+    setIsPlaying(false);
+    if (ytPlayer.current && isReady) ytPlayer.current.stopVideo();
+    if (roomId && userId) {
+      sendPauseCommand(0);
+      sendVideoStateUpdate({ isPlaying: false, currentVideoId: '', currentTime: 0, duration: 0, lastUpdate: Date.now() });
+      sendStateUpdate({ queue: [], currentSong: null, isPlaying: false, repeatMode, isShuffled }, true);
+    }
+  }, [isReady, roomId, userId, sendPauseCommand, sendVideoStateUpdate, sendStateUpdate, repeatMode, isShuffled]);
+
   // YouTube arama - useCallback ile optimize et
   const searchYouTube = useCallback(async (query: string) => {
     if (!query.trim()) return;
-    
+
     setIsSearching(true);
     try {
       const response = await apiRequest('GET', `/api/youtube/search?q=${encodeURIComponent(query)}`);
       const data = await response.json();
-      
+
       if (data.items && data.items.length > 0) {
         const video = data.items[0];
         const song: Song = {
@@ -581,8 +700,9 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
   // Search submit handler - useCallback ile optimize et
   const handleSearchSubmit = useCallback((e: React.FormEvent) => {
     e.preventDefault();
-    searchYouTube(search);
-  }, [search, searchYouTube]);
+    if (looksLikeUrl(search)) addFromLink(search.trim());
+    else searchYouTube(search);
+  }, [search, searchYouTube, addFromLink]);
 
   // Search input change handler - useCallback ile optimize et
   const handleSearchChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
@@ -642,39 +762,38 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
   }, [queue]);
 
   return (
-    <Card className="glass bg-gradient-to-br from-[#0a0d1aee] via-[#1a1f3a99] to-[#2a2f5a88] border border-[#4dc9fa22] rounded-2xl shadow-2xl p-6 w-full max-w-md backdrop-blur-xl relative overflow-hidden">
-      {/* Arka plan efekti */}
-      <div className="absolute inset-0 bg-gradient-to-br from-[#4dc9fa08] via-transparent to-[#4dc9fa04] pointer-events-none"></div>
-      
+    <section className="gc-panel p-3 sm:p-4 w-full h-full min-h-0 flex flex-col relative" aria-label="Müzik çalar">
       {/* Header */}
-      <div className="relative z-10 mb-4">
-        <h3 className="text-lg font-bold bg-gradient-to-r from-[#4dc9fa] to-[#7dd3fc] bg-clip-text text-transparent tracking-tight flex items-center gap-2">
-          <Music className="w-5 h-5" />
+      <div className="relative z-10 mb-3 flex-shrink-0">
+        <h3 className="gc-panel-title">
+          <Music size={15} aria-hidden="true" />
           Müzik Çalar
         </h3>
       </div>
-      
+
       {/* Arama */}
-      <form onSubmit={handleSearchSubmit} className="relative z-10 mb-4">
+      <form onSubmit={handleSearchSubmit} className="relative z-10 mb-3 flex-shrink-0">
         <div className="flex gap-2">
           <div className="relative flex-1">
             <Input
-              className="w-full bg-[#0f1422aa] text-[#e5eaff] border-[#4dc9fa33] placeholder-[#7c8dbb] focus:border-[#4dc9fa] focus:ring-[#4dc9fa22] rounded-lg h-9 pl-3 pr-10 backdrop-blur-sm transition-all duration-300 text-sm"
-              placeholder="🎵 Şarkı ara..."
+              className="w-full bg-[#0b0e1aaa] text-[#e8ecff] border-[#2ec8fa33] placeholder-[#9aa7d0] focus:border-[#2ec8fa] focus:ring-[#2ec8fa22] rounded-lg h-9 pl-3 pr-10 backdrop-blur-sm transition-all duration-300 text-sm"
+              placeholder="Şarkı ara veya link yapıştır"
+              aria-label="Şarkı ara veya YouTube linki yapıştır"
               value={search}
               onChange={handleSearchChange}
               disabled={isSearching}
             />
             {isSearching && (
               <div className="absolute right-2 top-1/2 transform -translate-y-1/2">
-                <Loader2 className="h-4 w-4 animate-spin text-[#4dc9fa]" />
+                <Loader2 className="h-4 w-4 animate-spin text-[#2ec8fa]" />
               </div>
             )}
           </div>
-          <Button 
-            type="submit" 
+          <Button
+            type="submit"
             disabled={isSearching || !search.trim()}
-            className="bg-gradient-to-r from-[#4dc9fa] to-[#3bb8e9] hover:from-[#3bb8e9] hover:to-[#2aa7d8] text-white font-medium rounded-lg h-9 px-3 transition-all duration-300 shadow-lg hover:shadow-[#4dc9fa33] disabled:opacity-50 text-sm"
+            aria-label="Ekle"
+            className="gc-primary h-9 px-3 text-sm"
           >
             {isSearching ? (
               <div className="flex items-center gap-1">
@@ -689,87 +808,90 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       </form>
 
       {/* Player */}
-      <div className="relative z-10 mb-4">
+      <div className="relative z-10 mb-3 flex-shrink-0">
         {/* YouTube Player Container - gizli, sadece ses çalar */}
         <div className="relative mb-3">
-          <div 
-            ref={playerRef} 
+          <div
+            ref={playerRef}
             style={{ position: 'absolute', opacity: 0, width: '1px', height: '1px', pointerEvents: 'none', zIndex: -1 }}
           ></div>
-          
+
           {/* Görsel: Albüm kapağı stili */}
           {currentSong ? (
-            <div className="relative rounded-xl overflow-hidden shadow-lg border border-[#4dc9fa22] bg-[#0f1422] p-4">
+            <div className="relative rounded-xl overflow-hidden shadow-lg border border-[#2ec8fa22] bg-[#0b0e1a] p-4">
               <div className="flex items-center gap-4">
                 <div className="relative flex-shrink-0">
-                  <img 
-                    src={currentSong.thumbnail} 
-                    alt={currentSong.title} 
-                    className="w-20 h-20 rounded-lg object-cover shadow-md" 
+                  <img
+                    src={currentSong.thumbnail}
+                    alt={currentSong.title}
+                    className="w-20 h-20 rounded-lg object-cover shadow-md"
                   />
                   {isPlaying && (
-                    <div className="absolute inset-0 bg-[#4dc9fa22] rounded-lg flex items-center justify-center">
+                    <div className="absolute inset-0 bg-[#2ec8fa22] rounded-lg flex items-center justify-center">
                       <div className="flex items-center gap-0.5">
-                        <div className="w-1 h-4 bg-[#4dc9fa] rounded-full animate-pulse" style={{animationDelay: '0ms'}}></div>
-                        <div className="w-1 h-6 bg-[#4dc9fa] rounded-full animate-pulse" style={{animationDelay: '150ms'}}></div>
-                        <div className="w-1 h-3 bg-[#4dc9fa] rounded-full animate-pulse" style={{animationDelay: '300ms'}}></div>
-                        <div className="w-1 h-5 bg-[#4dc9fa] rounded-full animate-pulse" style={{animationDelay: '100ms'}}></div>
+                        <div className="w-1 h-4 bg-[#2ec8fa] rounded-full animate-pulse" style={{animationDelay: '0ms'}}></div>
+                        <div className="w-1 h-6 bg-[#2ec8fa] rounded-full animate-pulse" style={{animationDelay: '150ms'}}></div>
+                        <div className="w-1 h-3 bg-[#2ec8fa] rounded-full animate-pulse" style={{animationDelay: '300ms'}}></div>
+                        <div className="w-1 h-5 bg-[#2ec8fa] rounded-full animate-pulse" style={{animationDelay: '100ms'}}></div>
                       </div>
                     </div>
                   )}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <p className="text-[#e5eaff] font-medium text-sm truncate">{currentSong.title}</p>
-                  <p className="text-[#aab7e7] text-xs truncate mt-1">{currentSong.artist}</p>
+                  <p className="text-[#e8ecff] font-medium text-sm truncate">{currentSong.title}</p>
+                  <p className="text-[#c3cdee] text-xs truncate mt-1">{currentSong.artist}</p>
                   <div className="flex items-center gap-2 mt-2">
-                    <div className={`w-1.5 h-1.5 rounded-full ${isPlaying ? 'bg-[#4dc9fa] animate-pulse' : 'bg-[#7c8dbb]'}`}></div>
-                    <span className="text-[#7c8dbb] text-xs">{isPlaying ? 'Çalıyor' : 'Duraklatıldı'}</span>
+                    <div className={`w-1.5 h-1.5 rounded-full ${isPlaying ? 'bg-[#2ec8fa] animate-pulse' : 'bg-[#9aa7d0]'}`}></div>
+                    <span className="text-[#9aa7d0] text-xs">{isPlaying ? 'Çalıyor' : 'Duraklatıldı'}</span>
                   </div>
                 </div>
               </div>
             </div>
           ) : (
-            <div className="rounded-xl border border-[#4dc9fa22] bg-[#0f1422] p-6 text-center">
-              <Music className="h-8 w-8 mx-auto mb-2 text-[#4dc9fa] opacity-50" />
-              <p className="text-[#aab7e7] text-sm">Şarkı arayın ve çalmaya başlayın</p>
+            <div className="rounded-xl border border-[#2ec8fa22] bg-[#0b0e1a] p-6 text-center">
+              <Music className="h-8 w-8 mx-auto mb-2 text-[#2ec8fa] opacity-50" />
+              <p className="text-[#c3cdee] text-sm">Şarkı ara veya YouTube video ya da playlist linki yapıştır</p>
             </div>
           )}
-          
+
           {!isReady && (
-            <div className="absolute inset-0 bg-[#0f1422cc] backdrop-blur-sm rounded-xl flex items-center justify-center">
+            <div className="absolute inset-0 bg-[#0b0e1acc] backdrop-blur-sm rounded-xl flex items-center justify-center">
               <div className="text-center">
-                <Loader2 className="h-8 w-8 animate-spin text-[#4dc9fa] mx-auto mb-2" />
-                <p className="text-[#aab7e7] text-sm">Yükleniyor...</p>
+                <Loader2 className="h-8 w-8 animate-spin text-[#2ec8fa] mx-auto mb-2" />
+                <p className="text-[#c3cdee] text-sm">Yükleniyor...</p>
               </div>
             </div>
           )}
         </div>
-        
 
-        
+
+
         {/* Kontroller */}
         <div className="flex items-center justify-center gap-4 mb-3">
-          <Button 
-            variant="ghost" 
-            size="icon" 
-            onClick={prevSong} 
-            className="w-10 h-10 rounded-full bg-[#0f1422aa] text-[#e5eaff] hover:bg-[#4dc9fa22] hover:text-[#4dc9fa] border border-[#4dc9fa22] transition-all duration-300 backdrop-blur-sm"
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={prevSong}
+            aria-label="Önceki şarkı"
+            className="w-10 h-10 rounded-full bg-[#0b0e1aaa] text-[#e8ecff] hover:bg-[#2ec8fa22] hover:text-[#2ec8fa] border border-[#2ec8fa22] transition-all duration-300 backdrop-blur-sm"
           >
             <SkipBack className="h-4 w-4" />
           </Button>
-          <Button 
-            variant="ghost" 
-            size="icon" 
-            onClick={togglePlayPause} 
-            className="w-12 h-12 rounded-full bg-gradient-to-r from-[#4dc9fa] to-[#3bb8e9] text-white hover:from-[#3bb8e9] hover:to-[#2aa7d8] shadow-lg hover:shadow-[#4dc9fa44] transition-all duration-300"
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={togglePlayPause}
+            aria-label={isPlaying ? 'Duraklat' : 'Oynat'}
+            className="w-12 h-12 rounded-full bg-[#2ec8fa] text-[#07101c] hover:bg-[#5ad4fb] hover:text-[#07101c] transition-colors"
           >
             {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5 ml-0.5" />}
           </Button>
-          <Button 
-            variant="ghost" 
-            size="icon" 
-            onClick={nextSong} 
-            className="w-10 h-10 rounded-full bg-[#0f1422aa] text-[#e5eaff] hover:bg-[#4dc9fa22] hover:text-[#4dc9fa] border border-[#4dc9fa22] transition-all duration-300 backdrop-blur-sm"
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={nextSong}
+            aria-label="Sonraki şarkı"
+            className="w-10 h-10 rounded-full bg-[#0b0e1aaa] text-[#e8ecff] hover:bg-[#2ec8fa22] hover:text-[#2ec8fa] border border-[#2ec8fa22] transition-all duration-300 backdrop-blur-sm"
           >
             <SkipForward className="h-4 w-4" />
           </Button>
@@ -778,38 +900,42 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
         {/* Ses ve Mod Kontrolleri */}
         <div className="flex items-center gap-4 mb-3">
           <div className="flex items-center gap-2 flex-1">
-            <Volume2 className="h-4 w-4 text-[#4dc9fa]" />
-            <Slider 
-              value={[volume]} 
-              max={100} 
-              step={1} 
-              className="flex-1" 
+            <Volume2 className="h-4 w-4 text-[#2ec8fa]" />
+            <Slider
+              value={[volume]}
+              max={100}
+              step={1}
+              className="flex-1"
+              aria-label="Müzik ses seviyesi"
               onValueChange={handleVolumeChange}
             />
-            <span className="text-[#aab7e7] text-xs font-mono w-8 text-center">{volume}%</span>
+            <span className="text-[#c3cdee] text-xs font-mono w-8 text-center">{volume}%</span>
           </div>
-          
+
           <div className="flex items-center gap-2">
-            <Button 
-              variant="ghost" 
-              size="icon" 
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={toggleShuffle}
+              aria-label="Karıştır"
+              aria-pressed={isShuffled}
               className={`w-8 h-8 rounded-full transition-all duration-300 backdrop-blur-sm ${
-                isShuffled 
-                  ? 'bg-[#4dc9fa22] text-[#4dc9fa] border border-[#4dc9fa]' 
-                  : 'bg-[#0f1422aa] text-[#aab7e7] border border-[#4dc9fa22] hover:bg-[#4dc9fa11]'
+                isShuffled
+                  ? 'bg-[#2ec8fa22] text-[#2ec8fa] border border-[#2ec8fa]'
+                  : 'bg-[#0b0e1aaa] text-[#c3cdee] border border-[#2ec8fa22] hover:bg-[#2ec8fa11]'
               }`}
             >
               <Shuffle className="h-3.5 w-3.5" />
             </Button>
-            <Button 
-              variant="ghost" 
-              size="icon" 
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={toggleRepeatMode}
+              aria-label={repeatMode === 'one' ? 'Tekrar: tek şarkı' : repeatMode === 'all' ? 'Tekrar: tüm kuyruk' : 'Tekrar kapalı'}
               className={`w-8 h-8 rounded-full transition-all duration-300 backdrop-blur-sm ${
-                repeatMode !== 'none' 
-                  ? 'bg-[#4dc9fa22] text-[#4dc9fa] border border-[#4dc9fa]' 
-                  : 'bg-[#0f1422aa] text-[#aab7e7] border border-[#4dc9fa22] hover:bg-[#4dc9fa11]'
+                repeatMode !== 'none'
+                  ? 'bg-[#2ec8fa22] text-[#2ec8fa] border border-[#2ec8fa]'
+                  : 'bg-[#0b0e1aaa] text-[#c3cdee] border border-[#2ec8fa22] hover:bg-[#2ec8fa11]'
               }`}
             >
               {repeatMode === 'one' ? <Repeat1 className="h-3.5 w-3.5" /> : <Repeat className="h-3.5 w-3.5" />}
@@ -819,70 +945,74 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
       </div>
 
       {/* Kuyruk */}
-      <div className="relative z-10">
-        <div className="flex items-center justify-between mb-3">
-          <h4 className="text-sm font-semibold bg-gradient-to-r from-[#4dc9fa] to-[#7dd3fc] bg-clip-text text-transparent flex items-center gap-1">
-            <Music className="w-4 h-4" />
+      <div className="relative z-10 flex-1 min-h-[12rem] flex flex-col">
+        <div className="flex items-center justify-between mb-2 flex-shrink-0">
+          <h4 className="gc-panel-title">
             Kuyruk
+            <span className="gc-badge">{queue.length}</span>
           </h4>
-          <Badge className="bg-[#4dc9fa22] text-[#4dc9fa] border border-[#4dc9fa] rounded-full px-2 py-0.5 text-xs">
-            {queue.length}
-          </Badge>
+          {queue.length > 1 && (
+            <button type="button" onClick={clearQueue} className="text-xs text-[#9aa7d0] hover:text-red-300 transition-colors">
+              Temizle
+            </button>
+          )}
         </div>
-        
-        <ScrollArea className="h-48 rounded-lg border border-[#4dc9fa22] bg-[#0f1422aa] backdrop-blur-sm">
+
+        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin rounded-lg border border-[#262c47] bg-[#0b0e1a]">
           <div className="p-3 space-y-2">
             {sortedQueue.length === 0 ? (
               <div className="text-center py-6">
-                <Music className="h-8 w-8 mx-auto mb-2 text-[#4dc9fa]" />
-                <p className="text-[#aab7e7] text-sm">Kuyruk boş</p>
-                <p className="text-[#7c8dbb] text-xs">Şarkı arayıp kuyruğa ekleyin</p>
+                <Music className="h-8 w-8 mx-auto mb-2 text-[#2ec8fa]" />
+                <p className="text-[#c3cdee] text-sm">Kuyruk boş</p>
+                <p className="text-[#9aa7d0] text-xs">Şarkı veya playlist ekle</p>
               </div>
             ) : (
               sortedQueue.map((song, index) => (
-                <div 
-                  key={song.id} 
+                <div
+                  key={song.id}
                   className={`flex items-center gap-3 p-2 rounded-lg border transition-all duration-300 backdrop-blur-sm ${
-                    currentSong?.id === song.id 
-                      ? 'bg-[#4dc9fa22] border-[#4dc9fa] shadow-[#4dc9fa22]' 
-                      : 'bg-[#0f1422aa] border-[#4dc9fa22] hover:bg-[#4dc9fa11] hover:border-[#4dc9fa44]'
+                    currentSong?.id === song.id
+                      ? 'bg-[#2ec8fa22] border-[#2ec8fa] shadow-[#2ec8fa22]'
+                      : 'bg-[#0b0e1aaa] border-[#2ec8fa22] hover:bg-[#2ec8fa11] hover:border-[#2ec8fa44]'
                   }`}
                 >
                   {/* Thumbnail - Sabit boyut */}
                   <div className="relative flex-shrink-0">
-                    <img 
-                      src={song.thumbnail} 
-                      alt={song.title} 
-                      className="w-10 h-10 rounded-lg object-cover shadow-md" 
+                    <img
+                      src={song.thumbnail}
+                      alt=""
+                      loading="lazy"
+                      className="w-10 h-10 rounded-lg object-cover shadow-md"
                     />
                     {currentSong?.id === song.id && (
-                      <div className="absolute inset-0 bg-[#4dc9fa22] rounded-lg flex items-center justify-center">
-                        <div className="w-1.5 h-1.5 rounded-full bg-[#4dc9fa] animate-pulse"></div>
+                      <div className="absolute inset-0 bg-[#2ec8fa22] rounded-lg flex items-center justify-center">
+                        <div className="w-1.5 h-1.5 rounded-full bg-[#2ec8fa] animate-pulse"></div>
                       </div>
                     )}
                   </div>
-                  
+
                   {/* Şarkı Bilgileri - Responsive */}
                   <div className="flex-1 min-w-0 overflow-hidden">
-                    <p className="text-[#e5eaff] font-medium text-sm leading-tight break-words line-clamp-2">
+                    <p className="text-[#e8ecff] font-medium text-sm leading-tight break-words line-clamp-2">
                       {song.title}
                     </p>
-                    <p className="text-[#aab7e7] text-xs leading-tight break-words line-clamp-1 mt-0.5">
+                    <p className="text-[#c3cdee] text-xs leading-tight break-words line-clamp-1 mt-0.5">
                       {song.artist}
                     </p>
                     <div className="flex items-center gap-2 mt-1">
-                      <span className="text-[#7c8dbb] text-xs flex-shrink-0">#{song.queue_position + 1}</span>
+                      <span className="text-[#9aa7d0] text-xs flex-shrink-0">#{song.queue_position + 1}</span>
                       {currentSong?.id === song.id && (
-                        <span className="text-[#4dc9fa] text-xs font-medium flex-shrink-0">Çalıyor</span>
+                        <span className="text-[#2ec8fa] text-xs font-medium flex-shrink-0">Çalıyor</span>
                       )}
                     </div>
                   </div>
-                  
+
                   {/* Silme Butonu - Sabit boyut */}
-                  <Button 
-                    variant="ghost" 
-                    size="icon" 
+                  <Button
+                    variant="ghost"
+                    size="icon"
                     onClick={() => removeSong(song.id)}
+                    aria-label={`${song.title} kuyruktan çıkar`}
                     className="w-6 h-6 rounded-full bg-[#ff475722] text-red-400 hover:bg-[#ff475744] hover:text-red-300 transition-all duration-300 flex-shrink-0"
                   >
                     <X className="h-3 w-3" />
@@ -891,12 +1021,12 @@ const MusicPlayer: React.FC<MusicPlayerProps> = memo(({ currentUser, isMuted = f
               ))
             )}
           </div>
-        </ScrollArea>
+        </div>
       </div>
-    </Card>
+    </section>
   );
 });
 
 MusicPlayer.displayName = "MusicPlayer";
 
-export default MusicPlayer; 
+export default MusicPlayer;

@@ -10,16 +10,17 @@
     "build": "npm run build:client && npm run build:server",
     "build:client": "vite build",
     "build:server": "esbuild server/index.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
-    "build:electron": "esbuild electron/main.ts electron/preload.ts --platform=node --packages=external --bundle=false --format=esm --outdir=dist-electron",
+    "build:electron": "esbuild electron/main.ts --platform=node --packages=external --format=esm --outdir=dist-electron && esbuild electron/preload.ts --platform=node --packages=external --format=cjs --outfile=dist-electron/preload.cjs",
     "start": "node dist/index.js",
     "check": "tsc",
+    "test": "npm run build && tsx --test tests/*.test.ts",
     "db:push": "drizzle-kit push",
     "electron:dev": "npm run build && npm run build:electron && electron .",
     "electron:build": "npm run build && npm run build:electron && electron-builder",
     "electron:preview": "npm run electron:dev"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
@@ -68,8 +69,8 @@
     "connect-pg-simple": "^10.0.0",
     "date-fns": "^3.6.0",
     "dotenv": "^16.5.0",
-    "drizzle-orm": "^0.39.1",
-    "drizzle-zod": "^0.7.0",
+    "drizzle-orm": "^0.45.4",
+    "drizzle-zod": "^0.8.3",
     "embla-carousel-react": "^8.6.0",
     "esbuild": "^0.25.0",
     "express": "^4.21.2",
@@ -105,10 +106,10 @@
     "tsparticles-engine": "^2.12.0",
     "tw-animate-css": "^1.2.5",
     "vaul": "^1.1.2",
-    "vite": "^5.4.14",
+    "vite": "^6.4.5",
     "wouter": "^3.3.5",
     "ws": "^8.18.0",
-    "zod": "^3.24.2",
+    "zod": "^4.6.7",
     "zod-validation-error": "^3.4.0"
   },
   "devDependencies": {
@@ -151,8 +152,7 @@
         "filter": [
           "dist/**",
           "node_modules/**",
-          "package.json",
-          ".env"
+          "package.json"
         ]
       }
     ],

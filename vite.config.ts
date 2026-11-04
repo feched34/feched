@@ -1,8 +1,11 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
+import { fileURLToPath } from "url";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
 import { cartographer } from "@replit/vite-plugin-cartographer";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(({ mode }) => ({
   plugins: [
@@ -22,7 +25,7 @@ export default defineConfig(({ mode }) => ({
   root: path.resolve(__dirname, "client"),
   base: './',
   build: {
-    outDir: path.resolve(__dirname, "dist"),
+    outDir: path.resolve(__dirname, "dist", "public"),
     emptyOutDir: true,
     minify: 'terser',
     terserOptions: {
@@ -35,9 +38,9 @@ export default defineConfig(({ mode }) => ({
       output: {
         manualChunks: {
           vendor: ['react', 'react-dom'],
-          livekit: ['livekit-client', '@livekit/krisp-noise-filter'],
+          // Krisp 5 MB'tan büyük; yalnızca LiveKit Cloud'da gerektiğinde indirilsin.
+          livekit: ['livekit-client'],
           ui: ['@radix-ui/react-toast', '@radix-ui/react-tooltip'],
-          particles: ['tsparticles', '@tsparticles/react'],
         },
       },
     },

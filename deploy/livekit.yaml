@@ -1,0 +1,14 @@
+# Anahtarlar LIVEKIT_KEYS ortam değişkeninden gelir, bu dosyaya yazılmaz.
+port: 7880
+# Bağlantı yalnızca Caddy üzerinden (wss) gelsin.
+bind_addresses:
+  - "127.0.0.1"
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  use_external_ip: true
+room:
+  auto_create: true
+  empty_timeout: 300
+logging:
+  level: info

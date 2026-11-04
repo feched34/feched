@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { storage } from "./storage";
-import { insertParticipantSchema, type LiveKitTokenRequest, type LiveKitTokenResponse } from "@shared/schema";
+import { type ChatMessage, type LiveKitTokenResponse } from "@shared/schema";
 import { AccessToken } from "livekit-server-sdk";
 import multer from "multer";
 import path from "path";
@@ -10,12 +10,76 @@ import fs from "fs";
 import rateLimit from "express-rate-limit";
 import { v2 as cloudinary } from "cloudinary";
 import { Readable } from "stream";
+import { z } from 'zod';
+import { parseYouTubeLink } from "@shared/youtube-link";
+import { MAX_PLAYLIST_SONGS, resolveYouTubeLink, YouTubeResolveError } from "./youtube";
+import { cleanFileName, createSessionToken, displayNameOf, isAllowedOrigin, isAudioFile, requireSession, verifySessionToken, type Session } from "./security";
+
+const MAX_QUEUE_SONGS = 500;
+const MAX_SOUNDS_PER_ROOM = 50;
+const WS_MESSAGES_PER_WINDOW = 60;
+const WS_WINDOW_MS = 10_000;
+const YOUTUBE_IMAGE = /^https:\/\/([a-z0-9-]+\.)*(ytimg\.com|ggpht\.com)\//i;
+const roomIdSchema = z.string().trim().min(1).max(100).transform(value => value.toLowerCase());
+// Kuyruk diğer tarayıcılarda gösterildiği için şarkı alanları sınırlandırılır;
+// kapak yalnızca YouTube'dan yüklenir, böylece kimse başkasının IP'sini yabancı bir adrese düşüremez.
+const songSchema = z.object({
+  id: z.string().min(1).max(100),
+  title: z.string().max(500),
+  artist: z.string().max(500).optional(),
+  video_id: z.string().min(1).max(100).optional(),
+  thumbnail: z.string().max(2048).optional(),
+  duration: z.string().max(50).optional(),
+  queue_position: z.number().finite().optional(),
+}).transform(song => {
+  const videoId = song.video_id || song.id;
+  return {
+    id: song.id,
+    title: song.title,
+    artist: song.artist ?? '',
+    video_id: videoId,
+    thumbnail: song.thumbnail && YOUTUBE_IMAGE.test(song.thumbnail) ? song.thumbnail : `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg`,
+    duration: song.duration ?? 'Unknown',
+    queue_position: song.queue_position ?? 0,
+  };
+});
+const songBatchSchema = z.array(songSchema).min(1).max(MAX_PLAYLIST_SONGS);
+const musicStateSchema = z.object({
+  queue: z.array(songSchema).max(MAX_QUEUE_SONGS).optional(),
+  currentSong: songSchema.nullable().optional(),
+  isPlaying: z.boolean().optional(),
+  repeatMode: z.enum(['none', 'all', 'one']).optional(),
+  isShuffled: z.boolean().optional(),
+});
+const videoStateSchema = z.object({
+  isPlaying: z.boolean(),
+  currentTime: z.number().finite().min(0).default(0),
+  duration: z.number().finite().min(0).default(0),
+  videoId: z.string().max(100).nullish(),
+});
+const playSchema = z.object({ videoId: z.string().min(1).max(100), currentTime: z.number().finite().min(0).default(0) });
+const soundIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
+const chatInputSchema = z.object({ content: z.string().trim().min(1).max(4000) });
+const nicknameSchema = z.string().trim().min(1).max(32).regex(/^[^\p{C}<>]+$/u);
+
+function formatChatMessage(message: ChatMessage) {
+  return {
+    id: 'm' + message.id,
+    user: { id: message.userId, name: message.userName, avatar: '/logo.png' },
+    content: message.content,
+    createdAt: new Date(message.createdAt).toISOString(),
+    type: 'text' as const,
+  };
+}
 
 interface ExtendedWebSocket extends WebSocket {
   roomId?: string;
+  session?: Session;
   isAlive?: boolean;
   lastPing?: number;
   reconnectAttempts?: number;
+  messageCount?: number;
+  windowStart?: number;
 }
 
 // Oda bazlı soundboard state'ini memory'de tutmak için
@@ -30,8 +94,8 @@ type VideoState = {
   lastUpdate: number;
 };
 
-const roomSoundboardState: Record<string, SoundboardState> = {};
-const roomVideoState: Record<string, VideoState> = {};
+const roomSoundboardState: Record<string, SoundboardState> = Object.create(null);
+const roomVideoState: Record<string, VideoState> = Object.create(null);
 
 // Cloudinary yapılandırması
 cloudinary.config({
@@ -45,7 +109,7 @@ cloudinary.config({
 const upload = multer({
   storage: multer.memoryStorage(),
   fileFilter: (req: any, file: Express.Multer.File, cb: any) => {
-    const allowedTypes = ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/mp3', 'audio/m4a'];
+    const allowedTypes = ['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/mp3', 'audio/m4a', 'audio/x-m4a', 'audio/mp4', 'audio/aac', 'audio/flac'];
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
@@ -60,7 +124,8 @@ const upload = multer({
 // Buffer'ı Cloudinary'e stream olarak yükle
 function uploadToCloudinary(buffer: Buffer, filename: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const publicId = `sounds/${Date.now()}-${filename.replace(/\.[^/.]+$/, '')}`;
+    const slug = filename.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+    const publicId = `sounds/${Date.now()}-${slug}`;
     const uploadStream = cloudinary.uploader.upload_stream(
       {
         resource_type: 'video', // Cloudinary ses dosyaları için 'video' kullanır
@@ -79,26 +144,33 @@ function uploadToCloudinary(buffer: Buffer, filename: string): Promise<string> {
 export async function registerRoutes(app: Express): Promise<Server> {
   const httpServer = createServer(app);
 
-  // Render.com için WebSocket proxy ayarları
-  app.use('/ws', (req, res, next) => {
-    if (req.headers.upgrade && req.headers.upgrade.toLowerCase() === 'websocket') {
-      console.log('🎯 WebSocket upgrade request detected');
-      res.setHeader('Upgrade', 'websocket');
-      res.setHeader('Connection', 'Upgrade');
-      res.setHeader('Sec-WebSocket-Accept', 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+  app.param('roomId', (req, res, next, value) => {
+    const result = roomIdSchema.safeParse(value);
+    if (!result.success) return res.status(400).json({ message: 'Invalid room ID' });
+    req.params.roomId = result.data;
+    next();
+  });
+  app.use('/api', (req, res, next) => {
+    if (req.body?.roomId !== undefined) {
+      const result = roomIdSchema.safeParse(req.body.roomId);
+      if (!result.success) return res.status(400).json({ message: 'Invalid room ID' });
+      req.body.roomId = result.data;
     }
     next();
   });
 
-  // WebSocket server
-  const wss = new WebSocketServer({ 
-    server: httpServer, 
+  const wss = new WebSocketServer({
+    server: httpServer,
     path: '/ws',
     perMessageDeflate: false,
     maxPayload: 1024 * 1024,
-    skipUTF8Validation: true,
-    handleProtocols: () => 'websocket',
-    clientTracking: true
+    clientTracking: true,
+    verifyClient: ({ origin, req }: { origin?: string; req: { url?: string; headers: { host?: string } } }) => {
+      // Başka sitelerin ziyaretçinin tarayıcısı üzerinden bağlanmasını engeller.
+      if (origin && !isAllowedOrigin(origin, req.headers.host)) return false;
+      const token = new URL(req.url || '', 'http://localhost').searchParams.get('token');
+      return verifySessionToken(token) !== null;
+    },
   });
 
   // LiveKit configuration
@@ -111,12 +183,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   }
 
   // Oda bazlı müzik state'ini memory'de tutmak için
-  const roomMusicState: Record<string, any> = {};
+  const roomMusicState: Record<string, any> = Object.create(null);
 
   // Rate limiting
   const authLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 15,
+    max: parseInt(process.env.AUTH_RATE_LIMIT || '15'),
     message: { message: "Çok fazla istek. Lütfen bekleyin." }
   });
   const youtubeLimiter = rateLimit({
@@ -124,31 +196,59 @@ export async function registerRoutes(app: Express): Promise<Server> {
     max: 30,
     message: { message: "Çok fazla arama isteği. Lütfen bekleyin." }
   });
+  const chatLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 40,
+    message: { message: "Çok hızlı mesaj gönderiyorsun. Biraz bekle." }
+  });
+  const uploadLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 10,
+    message: { message: "Çok fazla dosya yükledin. Biraz bekle." }
+  });
+  app.use('/api', rateLimit({
+    windowMs: 60 * 1000,
+    max: 1200,
+    message: { message: "Çok fazla istek. Lütfen bekleyin." }
+  }));
 
   // ─── SES DOSYASI YÜKLEME — Cloudinary ───────────────────────────────────────
-  app.post("/api/sound/upload", upload.single('sound'), async (req, res) => {
+  app.post("/api/sound/upload", requireSession, uploadLimiter, upload.single('sound'), async (req, res) => {
     try {
-      const { roomId, userId } = req.body;
+      const { soundId } = req.body;
+      const { room: roomId, identity: userId } = res.locals.session as Session;
       const file = req.file;
 
-      if (!roomId || !userId || !file) {
-        return res.status(400).json({ message: "Room ID, user ID and sound file are required" });
+      if (!file) {
+        return res.status(400).json({ message: "Sound file is required" });
+      }
+      if (!isAudioFile(file.buffer)) {
+        return res.status(400).json({ message: 'Bu dosya geçerli bir ses dosyası değil' });
+      }
+      if ((roomSoundboardState[roomId]?.sounds.length ?? 0) >= MAX_SOUNDS_PER_ROOM) {
+        return res.status(400).json({ message: `Bir odada en fazla ${MAX_SOUNDS_PER_ROOM} ses paylaşılabilir` });
+      }
+      if (soundId !== undefined && (typeof soundId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(soundId))) {
+        return res.status(400).json({ message: 'Invalid sound ID' });
+      }
+      if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+        return res.status(503).json({ message: 'Ses paylaşımı için Cloudinary ayarları gerekli' });
       }
 
       // Cloudinary'e yükle
+      const fileName = cleanFileName(file.originalname);
       let cloudinaryUrl: string;
       try {
-        cloudinaryUrl = await uploadToCloudinary(file.buffer, file.originalname);
-        console.log(`☁️ Ses dosyası Cloudinary'e yüklendi: ${cloudinaryUrl}`);
+        cloudinaryUrl = await uploadToCloudinary(file.buffer, fileName);
       } catch (cloudErr) {
         console.error('Cloudinary upload error:', cloudErr);
         return res.status(500).json({ message: "Ses dosyası yüklenemedi" });
       }
 
       const soundData = {
-        id: `sound_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        name: file.originalname,
-        filename: file.originalname,
+        id: soundId || `sound_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+        name: fileName,
+        filename: fileName,
         path: cloudinaryUrl, // Artık kalıcı Cloudinary URL'si
         uploadedBy: userId,
         uploadedAt: new Date().toISOString(),
@@ -170,8 +270,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       });
 
-      res.json({ 
-        success: true, 
+      res.json({
+        success: true,
         sound: soundData,
         message: "Ses dosyası başarıyla yüklendi"
       });
@@ -187,24 +287,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/auth", authLimiter, async (req, res) => {
     try {
       if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET || !LIVEKIT_WS_URL) {
-        return res.status(503).json({ 
+        return res.status(503).json({
           message: "Voice chat service is temporarily unavailable.",
           error: "LIVEKIT_NOT_CONFIGURED"
         });
       }
 
-      const { nickname, roomName }: LiveKitTokenRequest = req.body;
-
-      if (!nickname || !roomName) {
-        return res.status(400).json({ message: "Nickname and room name are required" });
+      const input = z.object({ nickname: nicknameSchema, roomName: roomIdSchema }).safeParse(req.body);
+      if (!input.success) {
+        return res.status(400).json({ message: "Geçerli bir takma ad ve sunucu adı gir" });
       }
+      const { nickname, roomName } = input.data;
 
       // Oda adını normalize et — büyük/küçük harf duyarsızlığı için lowercase
       const normalizedRoom = roomName.trim().toLowerCase();
 
-      const timestamp = Date.now();
+      const identity = `${nickname}_${Date.now()}`;
       const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
-        identity: `${nickname}_${timestamp}`,
+        identity,
         ttl: '4h',
       });
 
@@ -217,64 +317,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
 
       const jwt = await token.toJwt();
-      console.log(`Generated token for ${nickname}_${timestamp}`);
 
-      await storage.createParticipant({ nickname, roomId: normalizedRoom });
-      broadcastParticipantUpdate(normalizedRoom);
-
-      res.json({ token: jwt, wsUrl: LIVEKIT_WS_URL! } as LiveKitTokenResponse);
+      res.json({ token: jwt, wsUrl: LIVEKIT_WS_URL!, sessionToken: createSessionToken(identity, normalizedRoom) } as LiveKitTokenResponse);
     } catch (error) {
       console.error("Error generating token:", error);
       res.status(500).json({ message: "Failed to generate token" });
     }
   });
 
-  // Get participants for a room
-  app.get("/api/rooms/:roomId/participants", async (req, res) => {
-    try {
-      const { roomId } = req.params;
-      const participants = await storage.getParticipantsByRoom(roomId);
-      res.json(participants);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to fetch participants" });
-    }
-  });
-
-  // Update participant mute status
-  app.patch("/api/participants/:id/mute", async (req, res) => {
-    try {
-      const { id } = req.params;
-      const { isMuted } = req.body;
-      await storage.updateParticipantMute(parseInt(id), isMuted);
-      const participant = await storage.getParticipant(parseInt(id));
-      if (participant) broadcastParticipantUpdate(participant.roomId);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ message: "Failed to update participant" });
-    }
-  });
-
-  // Remove participant
-  app.delete("/api/participants/:id", async (req, res) => {
-    try {
-      const { id } = req.params;
-      const participant = await storage.getParticipant(parseInt(id));
-      if (participant) {
-        await storage.removeParticipant(parseInt(id));
-        broadcastParticipantUpdate(participant.roomId);
-      }
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ message: "Failed to remove participant" });
-    }
-  });
-
   // YouTube arama endpoint
-  app.get("/api/youtube/search", youtubeLimiter, async (req, res) => {
+  app.get("/api/youtube/search", requireSession, youtubeLimiter, async (req, res) => {
     try {
       const { q } = req.query;
       if (!q || typeof q !== 'string') {
         return res.status(400).json({ message: "Query parameter 'q' is required" });
+      }
+
+      const youtubeKey = process.env.YOUTUBE_API_KEY || process.env.VITE_YOUTUBE_API_KEY;
+      if (youtubeKey) {
+        try {
+          const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&maxResults=1&q=${encodeURIComponent(q)}&type=video&key=${youtubeKey}`;
+          const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+          if (response.ok) return res.json(await response.json());
+        } catch { /* Try the alternative search services below. */ }
       }
 
       const invidiousInstances = [
@@ -289,10 +354,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       for (const instance of invidiousInstances) {
         try {
           const url = `${instance}/api/v1/search?q=${encodeURIComponent(q)}&type=video&sort_by=views`;
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 8000);
-          const response = await fetch(url, { signal: controller.signal, headers: { 'Accept': 'application/json' } });
-          clearTimeout(timeout);
+          const response = await fetch(url, { signal: AbortSignal.timeout(2500), headers: { 'Accept': 'application/json' } });
           if (!response.ok) throw new Error(`Invidious API error: ${response.status}`);
           const results = await response.json();
           if (results && Array.isArray(results) && results.length > 0) {
@@ -315,18 +377,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      const YOUTUBE_API_KEY = process.env.VITE_YOUTUBE_API_KEY || process.env.YOUTUBE_API_KEY;
-      if (YOUTUBE_API_KEY) {
-        try {
-          const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&maxResults=1&q=${encodeURIComponent(q)}&type=video&key=${YOUTUBE_API_KEY}`;
-          const response = await fetch(url);
-          if (response.ok) return res.json(await response.json());
-        } catch {}
-      }
-
       throw lastError || new Error('All search instances failed');
-    } catch (error: any) {
-      res.status(500).json({ message: "Failed to search YouTube", error: error.message });
+    } catch (error) {
+      res.status(502).json({ message: "Şarkı aranamadı. Linkini yapıştırmayı dene." });
+    }
+  });
+
+  // YouTube video veya playlist linkini şarkı listesine çevirir
+  app.get("/api/youtube/resolve", requireSession, youtubeLimiter, async (req, res) => {
+    const { url } = req.query;
+    const link = typeof url === 'string' && url.length <= 2048 ? parseYouTubeLink(url) : null;
+    if (!link) return res.status(400).json({ message: "Geçerli bir YouTube linki değil." });
+    try {
+      res.json(await resolveYouTubeLink(link, process.env.YOUTUBE_API_KEY || process.env.VITE_YOUTUBE_API_KEY));
+    } catch (error) {
+      if (error instanceof YouTubeResolveError) return res.status(error.status).json({ message: error.message });
+      res.status(502).json({ message: "YouTube'a şu an ulaşılamıyor." });
     }
   });
 
@@ -336,10 +402,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Müzik kontrol endpoint'leri
-  app.post("/api/music/play", async (req, res) => {
+  app.post("/api/music/play", requireSession, async (req, res) => {
     try {
-      const { roomId, videoId, userId, currentTime = 0 } = req.body;
-      if (!roomId || !videoId || !userId) return res.status(400).json({ message: "Room ID, video ID and user ID are required" });
+      const { roomId, userId } = req.body;
+      const input = playSchema.safeParse(req.body);
+      if (!input.success) return res.status(400).json({ message: "Video ID is required" });
+      const { videoId, currentTime } = input.data;
       if (!roomVideoState[roomId]) roomVideoState[roomId] = { isPlaying: false, currentVideoId: null, currentTime: 0, duration: 0, lastUpdate: Date.now() };
       roomVideoState[roomId] = { ...roomVideoState[roomId], isPlaying: true, currentVideoId: videoId, currentTime, lastUpdate: Date.now() };
       broadcastVideoState(roomId, roomVideoState[roomId]);
@@ -353,10 +421,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/music/pause", async (req, res) => {
+  app.post("/api/music/pause", requireSession, async (req, res) => {
     try {
-      const { roomId, userId, currentTime = 0 } = req.body;
-      if (!roomId || !userId) return res.status(400).json({ message: "Room ID and user ID are required" });
+      const { roomId, userId } = req.body;
+      const currentTime = Number.isFinite(req.body.currentTime) ? req.body.currentTime : 0;
       if (roomVideoState[roomId]) {
         roomVideoState[roomId].isPlaying = false;
         roomVideoState[roomId].currentTime = currentTime;
@@ -371,10 +439,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/music/stop", async (req, res) => {
+  app.post("/api/music/stop", requireSession, async (req, res) => {
     try {
       const { roomId, userId } = req.body;
-      if (!roomId || !userId) return res.status(400).json({ message: "Room ID and user ID are required" });
       if (roomVideoState[roomId]) {
         roomVideoState[roomId].isPlaying = false;
         roomVideoState[roomId].currentVideoId = null;
@@ -393,10 +460,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/music/queue", async (req, res) => {
+  app.post("/api/music/queue", requireSession, async (req, res) => {
     try {
-      const { roomId, song, userId } = req.body;
-      if (!roomId || !song || !userId) return res.status(400).json({ message: "Room ID, song and user ID are required" });
+      const { roomId, userId } = req.body;
+      const parsed = songSchema.safeParse(req.body.song);
+      if (!parsed.success) return res.status(400).json({ message: 'Invalid song' });
+      const song = parsed.data;
+      const state = roomMusicState[roomId] ||= { isPlaying: false, currentVideoId: null, queue: [] };
+      state.queue ||= [];
+      if (state.queue.length >= MAX_QUEUE_SONGS) return res.status(400).json({ message: 'Kuyruk dolu' });
+      if (!state.queue.some((item: any) => item.id === song.id)) state.queue.push(song);
+      state.currentSong ||= song;
       broadcastMusicControl(roomId, { type: 'add_to_queue', song, userId, timestamp: Date.now() });
       res.json({ success: true });
     } catch (error) {
@@ -404,10 +478,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/music/shuffle", async (req, res) => {
+  // Playlist gibi çok şarkılı eklemeler tek istekte yapılır
+  app.post("/api/music/queue/batch", requireSession, async (req, res) => {
+    try {
+      const { roomId, songs, userId } = req.body;
+      const parsed = songBatchSchema.safeParse(songs);
+      if (!parsed.success) return res.status(400).json({ message: "Songs are required" });
+      const state = roomMusicState[roomId] ||= { isPlaying: false, currentVideoId: null, queue: [] };
+      state.queue ||= [];
+      const known = new Set(state.queue.map((item: any) => item.id));
+      const added = parsed.data.filter(song => !known.has(song.id)).slice(0, Math.max(0, MAX_QUEUE_SONGS - state.queue.length));
+      state.queue.push(...added);
+      state.currentSong ||= added[0];
+      broadcastMusicControl(roomId, { type: 'add_batch_to_queue', songs: added, userId, timestamp: Date.now() });
+      res.json({ success: true, added: added.length });
+    } catch (error) {
+      res.status(500).json({ message: "Failed to add to queue" });
+    }
+  });
+
+  app.post("/api/music/shuffle", requireSession, async (req, res) => {
     try {
       const { roomId, userId, isShuffled } = req.body;
-      if (!roomId || !userId || typeof isShuffled !== 'boolean') return res.status(400).json({ message: "Room ID, user ID and shuffle state are required" });
+      if (typeof isShuffled !== 'boolean') return res.status(400).json({ message: "Shuffle state is required" });
+      (roomMusicState[roomId] ||= {}).isShuffled = isShuffled;
       broadcastMusicControl(roomId, { type: 'shuffle', isShuffled, userId, timestamp: Date.now() });
       res.json({ success: true });
     } catch (error) {
@@ -415,10 +509,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/music/repeat", async (req, res) => {
+  app.post("/api/music/repeat", requireSession, async (req, res) => {
     try {
       const { roomId, userId, repeatMode } = req.body;
-      if (!roomId || !userId || !repeatMode) return res.status(400).json({ message: "Room ID, user ID and repeat mode are required" });
+      if (!['none', 'all', 'one'].includes(repeatMode)) return res.status(400).json({ message: "Repeat mode is required" });
+      (roomMusicState[roomId] ||= {}).repeatMode = repeatMode;
       broadcastMusicControl(roomId, { type: 'repeat', repeatMode, userId, timestamp: Date.now() });
       res.json({ success: true });
     } catch (error) {
@@ -427,10 +522,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Ses kontrol endpoint'leri
-  app.post("/api/sound/play", async (req, res) => {
+  app.post("/api/sound/play", requireSession, async (req, res) => {
     try {
       const { roomId, soundId, userId } = req.body;
-      if (!roomId || !soundId || !userId) return res.status(400).json({ message: "Room ID, sound ID and user ID are required" });
+      if (!soundIdSchema.safeParse(soundId).success) return res.status(400).json({ message: "Sound ID is required" });
       broadcastSoundControl(roomId, { type: 'play_sound', soundId, userId, timestamp: Date.now() });
       res.json({ success: true });
     } catch (error) {
@@ -438,10 +533,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/sound/stop", async (req, res) => {
+  app.post("/api/sound/stop", requireSession, async (req, res) => {
     try {
       const { roomId, soundId, userId } = req.body;
-      if (!roomId || !soundId || !userId) return res.status(400).json({ message: "Room ID, sound ID and user ID are required" });
+      if (!soundIdSchema.safeParse(soundId).success) return res.status(400).json({ message: "Sound ID is required" });
       broadcastSoundControl(roomId, { type: 'stop_sound', soundId, userId, timestamp: Date.now() });
       res.json({ success: true });
     } catch (error) {
@@ -450,12 +545,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Video state güncelleme
-  app.post("/api/video/state", async (req, res) => {
+  app.post("/api/video/state", requireSession, async (req, res) => {
     try {
-      const { roomId, userId, isPlaying, currentTime, duration, videoId } = req.body;
-      if (!roomId || !userId) return res.status(400).json({ message: "Room ID and user ID are required" });
-      if (!roomVideoState[roomId]) roomVideoState[roomId] = { isPlaying: false, currentVideoId: null, currentTime: 0, duration: 0, lastUpdate: Date.now() };
-      roomVideoState[roomId] = { isPlaying, currentTime: currentTime || 0, duration: duration || 0, currentVideoId: videoId, lastUpdate: Date.now() };
+      const { roomId } = req.body;
+      const input = videoStateSchema.safeParse(req.body);
+      if (!input.success) return res.status(400).json({ message: "Invalid video state" });
+      const { isPlaying, currentTime, duration, videoId } = input.data;
+      roomVideoState[roomId] = { isPlaying, currentTime, duration, currentVideoId: videoId ?? null, lastUpdate: Date.now() };
       broadcastVideoState(roomId, roomVideoState[roomId]);
       res.json({ success: true });
     } catch (error) {
@@ -464,31 +560,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Chat messages
-  app.get("/api/chat/:roomId/messages", async (req, res) => {
+  app.get("/api/chat/:roomId/messages", requireSession, async (req, res) => {
     try {
       const { roomId } = req.params;
-      const limit = parseInt(req.query.limit as string) || 50;
+      const limitInput = z.coerce.number().int().min(1).max(200).safeParse(req.query.limit ?? 50);
+      if (!limitInput.success) return res.status(400).json({ message: 'Limit must be between 1 and 200' });
+      const limit = limitInput.data;
       res.json(await storage.getChatMessagesByRoom(roomId, limit));
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch chat messages" });
     }
   });
 
-  app.post("/api/chat/:roomId/messages", async (req, res) => {
+  app.post("/api/chat/:roomId/messages", requireSession, chatLimiter, async (req, res) => {
     try {
       const { roomId } = req.params;
-      const { userId, userName, userAvatar, content, messageType = 'text', mediaUrl } = req.body;
-      if (!userId || !userName || !content) return res.status(400).json({ message: "User ID, user name and content are required" });
+      const input = chatInputSchema.safeParse(req.body);
+      if (!input.success) return res.status(400).json({ message: 'Invalid chat message (maximum 4000 characters)' });
+      const { identity } = res.locals.session as Session;
 
-      const message = await storage.createChatMessage({ roomId, userId, userName, userAvatar, content, messageType, mediaUrl });
-      const chatMessage = {
-        id: 'm' + message.id,
-        user: { id: message.userId, name: message.userName, avatar: message.userAvatar || '/logo.png' },
-        content: message.content,
-        time: new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        type: message.messageType as 'text' | 'image' | 'video',
-        mediaUrl: message.mediaUrl
-      };
+      const message = await storage.createChatMessage({
+        roomId, userId: identity, userName: displayNameOf(identity), userAvatar: null, content: input.data.content, messageType: 'text', mediaUrl: null,
+      });
+      const chatMessage = formatChatMessage(message);
 
       // WebSocket üzerinden broadcast
       wss.clients.forEach((client: any) => {
@@ -497,75 +591,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       });
 
-      res.json({ success: true, message });
+      res.json({ success: true, message, chatMessage });
     } catch (error) {
       res.status(500).json({ message: "Failed to create chat message" });
     }
   });
 
-  app.delete("/api/chat/:roomId/messages", async (req, res) => {
-    try {
-      await storage.deleteChatMessagesByRoom(req.params.roomId);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ message: "Failed to delete chat messages" });
-    }
-  });
-
-  // SSE endpoint (sadece history için — yeni mesajlar WebSocket üzerinden geliyor)
-  const sseClients: Record<string, Map<string, any>> = {};
-
-  app.get('/api/chat/:roomId/events', (req, res) => {
-    const { roomId } = req.params;
-    const { userId } = req.query;
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      'Connection': 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
-      'X-Accel-Buffering': 'no'
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', roomId, userId })}\n\n`);
-    const clientId = `${roomId}-${userId}-${Date.now()}`;
-    if (!sseClients[roomId]) sseClients[roomId] = new Map();
-    sseClients[roomId].set(clientId, res);
-
-    storage.getChatMessagesByRoom(roomId, 50).then(messages => {
-      if (messages.length > 0) {
-        const formatted = messages.map(msg => ({
-          id: 'm' + msg.id,
-          user: { id: msg.userId, name: msg.userName, avatar: msg.userAvatar || '/logo.png' },
-          content: msg.content,
-          time: new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          type: msg.messageType as 'text' | 'image' | 'video',
-          mediaUrl: msg.mediaUrl
-        }));
-        res.write(`data: ${JSON.stringify({ type: 'chat_history', messages: formatted })}\n\n`);
-      }
-    }).catch(console.error);
-
-    const keepAlive = setInterval(() => {
-      if (res.writableEnded || res.destroyed) { clearInterval(keepAlive); return; }
-      try { res.write(`data: ${JSON.stringify({ type: 'ping', timestamp: Date.now() })}\n\n`); }
-      catch { clearInterval(keepAlive); }
-    }, 15000);
-
-    const cleanup = () => {
-      if (sseClients[roomId]) {
-        sseClients[roomId].delete(clientId);
-        if (sseClients[roomId].size === 0) delete sseClients[roomId];
-      }
-      clearInterval(keepAlive);
-    };
-    req.on('close', cleanup);
-    req.on('error', cleanup);
-  });
-
   // WebSocket connection handling
   wss.on('connection', (ws: ExtendedWebSocket, request) => {
-    const url = new URL(request.url || '', `http://${request.headers.host}`);
-    const roomId = url.searchParams.get('roomId');
-    ws.roomId = roomId || 'default-room';
+    const url = new URL(request.url || '', 'http://localhost');
+    const session = verifySessionToken(url.searchParams.get('token'));
+    if (!session) { ws.close(1008, 'Invalid session'); return; }
+    ws.session = session;
+    ws.roomId = session.room;
+    ws.messageCount = 0;
+    ws.windowStart = Date.now();
     ws.isAlive = true;
     ws.lastPing = Date.now();
     ws.reconnectAttempts = 0;
@@ -575,7 +615,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     ws.on('message', async (message: Buffer) => {
       try {
+        const now = Date.now();
+        if (now - ws.windowStart! > WS_WINDOW_MS) { ws.windowStart = now; ws.messageCount = 0; }
+        if (++ws.messageCount! > WS_MESSAGES_PER_WINDOW) return;
+
         const data = JSON.parse(message.toString());
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return;
 
         if (data.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
@@ -583,45 +628,32 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
 
         if (data.type === 'join_room') {
-          if (!data.roomId || typeof data.roomId !== 'string' || !data.roomId.trim()) {
+          const room = roomIdSchema.safeParse(data.roomId);
+          if (!room.success || room.data !== ws.session!.room) {
             ws.close(1008, 'Geçersiz roomId');
             return;
           }
-          ws.roomId = data.roomId;
+          data.roomId = room.data;
           if (roomMusicState[data.roomId]) ws.send(JSON.stringify({ type: 'music_state_broadcast', state: roomMusicState[data.roomId] }));
           if (roomVideoState[data.roomId]) ws.send(JSON.stringify({ type: 'video_state_broadcast', state: roomVideoState[data.roomId] }));
           if (roomSoundboardState[data.roomId]) ws.send(JSON.stringify({ type: 'soundboard_state_broadcast', state: roomSoundboardState[data.roomId] }));
           try {
             const msgs = await storage.getChatMessagesByRoom(data.roomId, 50);
             if (msgs.length > 0) {
-              const formatted = msgs.map(msg => ({
-                id: 'm' + msg.id,
-                user: { id: msg.userId, name: msg.userName, avatar: msg.userAvatar || '/logo.png' },
-                content: msg.content,
-                time: new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                type: msg.messageType as 'text' | 'image' | 'video',
-                mediaUrl: msg.mediaUrl
-              }));
-              ws.send(JSON.stringify({ type: 'chat_history', messages: formatted }));
+              ws.send(JSON.stringify({ type: 'chat_history', messages: msgs.map(formatChatMessage) }));
             }
           } catch (e) { console.error('Error fetching chat history:', e); }
-        }
-
-        if (data.type === 'video_state_update' && ws.roomId) {
-          roomVideoState[ws.roomId] = { ...data.state, lastUpdate: Date.now() };
-          wss.clients.forEach((client: ExtendedWebSocket) => {
-            if (client.readyState === WebSocket.OPEN && client.roomId === ws.roomId && client !== ws)
-              client.send(JSON.stringify({ type: 'video_state_broadcast', state: roomVideoState[ws.roomId!], timestamp: Date.now() }));
-          });
         }
 
         if (data.type === 'music_state_update' && ws.roomId) {
           // Queue dahil tüm state'i merge ederek sakla (yeni katılan kullanıcılar için)
           const musicRoomKey = ws.roomId;
+          const state = musicStateSchema.safeParse(data.state);
+          if (!state.success) return;
           roomMusicState[musicRoomKey] = {
             ...roomMusicState[musicRoomKey],
-            ...data.state,
-            queue: data.state.queue || roomMusicState[musicRoomKey]?.queue || [],
+            ...state.data,
+            queue: state.data.queue || roomMusicState[musicRoomKey]?.queue || [],
           };
           wss.clients.forEach((client: ExtendedWebSocket) => {
             if (client.readyState === WebSocket.OPEN && client.roomId === musicRoomKey)
@@ -629,38 +661,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
           });
         }
 
-        if (data.type === 'soundboard_state_update' && ws.roomId) {
-          roomSoundboardState[ws.roomId] = data.state;
-          wss.clients.forEach((client: ExtendedWebSocket) => {
-            if (client.readyState === WebSocket.OPEN && client.roomId === ws.roomId)
-              client.send(JSON.stringify({ type: 'soundboard_state_broadcast', state: data.state }));
-          });
-        }
-
-        if (data.type === 'play_sound' && ws.roomId && data.soundId) {
-          wss.clients.forEach((client: ExtendedWebSocket) => {
-            if (client.readyState === WebSocket.OPEN && client.roomId === ws.roomId)
-              client.send(JSON.stringify({ type: 'play_sound', soundId: data.soundId }));
-          });
-        }
-
-        if (data.type === 'chat_message' && ws.roomId && data.message) {
-          const savedMessage = await storage.createChatMessage({
-            roomId: ws.roomId, userId: data.userId, userName: data.userName,
-            userAvatar: data.userAvatar, content: data.message, messageType: 'text', mediaUrl: null
-          });
-          const chatMessage = {
-            id: 'm' + savedMessage.id,
-            user: { id: data.userId, name: data.userName, avatar: data.userAvatar || '/logo.png' },
-            content: data.message,
-            time: new Date(savedMessage.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            type: 'text' as const
-          };
-          wss.clients.forEach((client: ExtendedWebSocket) => {
-            if (client.readyState === WebSocket.OPEN && client.roomId === ws.roomId)
-              client.send(JSON.stringify({ type: 'chat_message', message: chatMessage }));
-          });
-        }
       } catch (error) {
         console.error('WebSocket message error:', error);
       }
@@ -680,26 +680,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   wss.on('close', () => clearInterval(heartbeatInterval));
 
-  // Broadcast participant updates — tek DB sorgusu (N+1 fix)
-  async function broadcastParticipantUpdate(roomId: string) {
-    const participants = await storage.getParticipantsByRoom(roomId);
-    wss.clients.forEach((client: ExtendedWebSocket) => {
-      if (client.readyState === WebSocket.OPEN && client.roomId === roomId)
-        client.send(JSON.stringify({ type: 'participants_update', participants }));
-    });
-  }
-
   function broadcastMusicControl(roomId: string, musicControl: any) {
     wss.clients.forEach((client: ExtendedWebSocket) => {
       if (client.readyState === WebSocket.OPEN && client.roomId === roomId)
-        client.send(JSON.stringify({ type: 'music_control', ...musicControl }));
+        client.send(JSON.stringify({ ...musicControl, action: musicControl.type, type: 'music_control' }));
     });
   }
 
   function broadcastSoundControl(roomId: string, soundControl: any) {
     wss.clients.forEach((client: ExtendedWebSocket) => {
       if (client.readyState === WebSocket.OPEN && client.roomId === roomId)
-        client.send(JSON.stringify({ type: 'sound_control', ...soundControl }));
+        client.send(JSON.stringify({ ...soundControl, action: soundControl.type, type: 'sound_control' }));
     });
   }
 

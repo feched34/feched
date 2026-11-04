@@ -1,5 +1,7 @@
 import { participants, chatMessages, type Participant, type InsertParticipant, type ChatMessage, type InsertChatMessage } from "@shared/schema";
 
+const MAX_MESSAGES_PER_ROOM = 500;
+
 export interface IStorage {
   getParticipant(id: number): Promise<Participant | undefined>;
   getParticipantsByRoom(roomId: string): Promise<Participant[]>;
@@ -90,6 +92,8 @@ export class MemStorage implements IStorage {
       createdAt: new Date(),
     };
     this.chatMessages.set(id, message);
+    const roomMessages = Array.from(this.chatMessages.values()).filter(item => item.roomId === message.roomId);
+    roomMessages.slice(0, Math.max(0, roomMessages.length - MAX_MESSAGES_PER_ROOM)).forEach(item => this.chatMessages.delete(item.id));
     return message;
   }
 
