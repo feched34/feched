@@ -12,6 +12,7 @@ import {
   RemoteAudioTrack,
 } from 'livekit-client';
 import { playbackLevels, savedVolume, saveVolume, clampVolume } from './volume';
+import { MicProcessor, captureOptions, savedNoiseMode, saveNoiseMode, type NoiseMode } from './noise-processor';
 
 export interface VoiceChatOptions {
   token: string;
@@ -39,19 +40,17 @@ export class VoiceChatService {
   private boostLimiter: DynamicsCompressorNode | null = null;
   private boosts: Map<RemoteAudioTrack, { source: MediaStreamAudioSourceNode; gain: GainNode }> = new Map();
   private outputDeviceId: string | null = null;
+  private noiseMode: NoiseMode = savedNoiseMode();
+  private deviceId: string | undefined;
 
   constructor() {
     this.room = new Room({
       adaptiveStream: true,
       dynacast: true,
-      audioCaptureDefaults: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        sampleRate: 48000,
-        channelCount: 1,
-      },
+      audioCaptureDefaults: captureOptions(savedNoiseMode()),
       publishDefaults: {
+        // Konuşma için Discord'un varsayılanı kadar: 64 kbps Opus.
+        audioPreset: { maxBitrate: 64_000 },
         dtx: true,      // sessizlikte bandwidth tasarrufu
         red: true,      // paket kaybında ses kalitesi
       },
@@ -210,35 +209,13 @@ export class VoiceChatService {
         }
       }
 
-      // Use browser-native noise suppression + echo cancellation.
-      // Web Audio API pipeline breaks Chrome's echo cancellation, so we rely
-      // on the browser's built-in processing which handles echo properly.
-      const trackOptions: any = {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-        sampleRate: 48000
-      };
-
-      if (deviceId) {
-        trackOptions.deviceId = deviceId;
-      }
-
-      this.audioTrack = await createLocalAudioTrack(trackOptions);
-
-      // Krisp yalnızca LiveKit Cloud'da çalışır; kendi sunucumuzda tarayıcının filtresi kullanılır.
-      // Büyük paket olduğu için de sadece gerektiğinde indirilir.
-      if (this.connectOptions?.wsUrl.includes('.livekit.cloud')) {
-        try {
-          const { KrispNoiseFilter, isKrispNoiseFilterSupported } = await import('@livekit/krisp-noise-filter');
-          if (isKrispNoiseFilterSupported()) {
-            await this.audioTrack.setProcessor(KrispNoiseFilter());
-          }
-        } catch (krispError) {
-          console.warn('Krisp yüklenemedi, tarayıcı filtresine devam ediliyor:', krispError);
-        }
-      }
+      // Yankı engeli yakalama sırasında uygulanır; sonradaki işleme zinciri onu bozmaz.
+      this.deviceId = deviceId;
+      this.audioTrack = await createLocalAudioTrack({
+        ...captureOptions(this.noiseMode),
+        ...(deviceId ? { deviceId } : {}),
+      });
+      await this.applyNoiseProcessor();
 
       await this.localParticipant.publishTrack(this.audioTrack);
     } catch (error) {
@@ -250,10 +227,48 @@ export class VoiceChatService {
   async switchAudioDevice(deviceId: string): Promise<void> {
     // Restart the published track without creating an unmuted replacement.
     if (this.audioTrack) {
-      await this.audioTrack.restartTrack({ deviceId });
+      this.deviceId = deviceId;
+      await this.audioTrack.restartTrack({ ...captureOptions(this.noiseMode), deviceId });
       return;
     }
     await this.publishAudio(deviceId);
+  }
+
+  getNoiseMode(): NoiseMode {
+    return this.noiseMode;
+  }
+
+  // Görüşme sırasında da değiştirilebilir; yeni ayarla mikrofon yeniden açılır.
+  async setNoiseMode(mode: NoiseMode): Promise<NoiseMode> {
+    this.noiseMode = mode;
+    saveNoiseMode(mode);
+    if (!this.audioTrack) return mode;
+    await this.audioTrack.stopProcessor();
+    await this.audioTrack.restartTrack({
+      ...captureOptions(mode),
+      ...(this.deviceId ? { deviceId: this.deviceId } : {}),
+    });
+    return this.applyNoiseProcessor();
+  }
+
+  // Filtre yüklenemezse (ör. model indirilemedi) ses kesilmesin diye tarayıcının
+  // filtresine geri dönülür. Hangi modun gerçekten çalıştığını döndürür.
+  private async applyNoiseProcessor(): Promise<NoiseMode> {
+    const track = this.audioTrack;
+    if (!track || this.noiseMode === 'off') return this.noiseMode;
+    try {
+      await track.setProcessor(new MicProcessor(this.noiseMode));
+      return this.noiseMode;
+    } catch (err) {
+      console.warn(`Gürültü engelleme (${this.noiseMode}) başlatılamadı, tarayıcı filtresine geçiliyor:`, err);
+      await track.stopProcessor().catch(() => {});
+      await track.restartTrack({
+        ...captureOptions('browser'),
+        ...(this.deviceId ? { deviceId: this.deviceId } : {}),
+      });
+      await track.setProcessor(new MicProcessor('browser')).catch(() => {});
+      return 'browser';
+    }
   }
 
   async switchOutputDevice(deviceId: string): Promise<void> {

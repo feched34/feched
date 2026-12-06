@@ -5,6 +5,7 @@ import ChatBox from '@/components/ChatBox';
 import MusicPlayer from '@/components/music/MusicPlayer';
 import SoundManager from '@/components/SoundManager';
 import VoiceControls from '@/components/VoiceControls';
+import { DesktopAppCard, DesktopAppButton } from '@/components/DesktopAppPromo';
 import { LoadingOverlay } from '@/components/ui/loading-overlay';
 import { ErrorModal } from '@/components/ui/error-modal';
 import { Volume2, Mic, MicOff, VolumeX, Headphones, LogOut, MessageCircle, Music, Users, Server, X, ChevronRight, ChevronDown, Link2, Check } from 'lucide-react';
@@ -64,13 +65,14 @@ function inviteRoomFromUrl(): string {
 function AuthCard({ logoSize, children }: { logoSize: 'lg' | 'md'; children: ReactNode }) {
   const size = logoSize === 'lg' ? 'w-24 h-24' : 'w-16 h-16';
   return (
-    <div className="min-h-[100dvh] flex items-center justify-center p-4">
+    <div className="min-h-[100dvh] flex flex-col items-center justify-center p-4">
       <main className="gc-panel w-full max-w-md p-6 sm:p-8 flex flex-col items-center shadow-2xl">
         <div className={`${size} rounded-full overflow-hidden mb-4 ring-1 ring-[#2ec8fa55] flex-shrink-0`}>
           <img src="/logo.png" alt="Goccord" className="w-full h-full object-cover scale-125" />
         </div>
         {children}
       </main>
+      <DesktopAppCard />
     </div>
   );
 }
@@ -178,6 +180,8 @@ export default function VoiceChat() {
     setPTTKey,
     switchAudioDevice,
     switchOutputDevice,
+    noiseMode,
+    setNoiseMode,
     setParticipantVolume,
   } = useVoiceChat({ nickname, roomName: serverName || 'default-room' });
 
@@ -429,6 +433,7 @@ export default function VoiceChat() {
           <button onClick={toggleDeafen} aria-label={isDeafened ? 'Sesi aç' : 'Sessize al'} className={`lg:hidden p-2 rounded-lg hover:bg-white/5 ${isDeafened ? 'text-red-400' : 'text-[#e8ecff]'}`}>
             {isDeafened ? <VolumeX size={18} /> : <Headphones size={18} />}
           </button>
+          <DesktopAppButton />
           <button onClick={copyInvite} className="flex items-center gap-1.5 p-2 sm:px-2.5 rounded-lg text-[#e8ecff] hover:bg-white/5 transition-colors text-sm" aria-label="Davet linkini kopyala">
             {inviteCopied ? <Check size={16} className="text-green-400" aria-hidden="true" /> : <Link2 size={16} aria-hidden="true" />}
             <span className="hidden sm:inline">Davet Et</span>
@@ -566,6 +571,8 @@ export default function VoiceChat() {
                   switchOutputDevice={switchOutputDevice}
                   pttKey={pttKey}
                   setPTTKey={setPTTKey}
+                  noiseMode={noiseMode}
+                  setNoiseMode={setNoiseMode}
                 />
               </div>
             </section>

@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 const result = await build({
   entryPoints: ['client/src/lib/livekit.ts'], bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'fake-devices', setup(build) {
-    build.onResolve({ filter: /^(livekit-client|@livekit\/krisp-noise-filter)$/ }, args => ({ path: args.path, namespace: 'fake' }));
+    build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|deepfilternet3-noise-filter)$/ }, args => ({ path: args.path, namespace: 'fake' }));
     build.onLoad({ filter: /.*/, namespace: 'fake' }, args => ({ contents: args.path === 'livekit-client' ? `
       export class RemoteParticipant {}
       export const Track = { Kind: { Audio: 'audio' } };
@@ -20,10 +20,14 @@ const result = await build({
         async connect() {} async disconnect() {} async startAudio() {}
         async switchActiveDevice(kind, deviceId) { this.output = { kind, deviceId }; return true; }
       }
-      export async function createLocalAudioTrack() {
-        return { isMuted: false, stopped: false, async mute() { this.isMuted = true; }, async unmute() { this.isMuted = false; }, async restartTrack(options) { this.deviceId = options.deviceId; }, stop() { this.stopped = true; } };
+      export async function createLocalAudioTrack(options) {
+        return { isMuted: false, stopped: false, options, processor: null,
+          async mute() { this.isMuted = true; }, async unmute() { this.isMuted = false; },
+          async restartTrack(options) { this.deviceId = options.deviceId; this.options = options; },
+          async setProcessor(processor) { this.processor = processor; }, async stopProcessor() { this.processor = null; },
+          stop() { this.stopped = true; } };
       }
-    ` : `export const isKrispNoiseFilterSupported = () => false; export const KrispNoiseFilter = () => ({});`, loader: 'js' }));
+    ` : `export default ''; export {};`, loader: 'js' }));
   } }],
 });
 const { VoiceChatService } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
@@ -40,6 +44,29 @@ test('changing microphone preserves mute and output selection uses the room', as
   const track = service.audioTrack;
   await service.disconnect();
   assert.equal(track.stopped, true);
+});
+
+test('noise mode picks capture options and processor, also mid-call', async () => {
+  const service = new VoiceChatService();
+  await service.connect({ token: 'fake', wsUrl: 'ws://test' });
+  await service.publishAudio('mic-1');
+  const track = service.audioTrack;
+  // Varsayılan: yapay zeka filtresi, tarayıcının filtresi üst üste binmesin diye kapalı.
+  assert.equal(service.getNoiseMode(), 'deepfilter');
+  assert.equal(track.options.noiseSuppression, false);
+  assert.equal(track.options.echoCancellation, true);
+  assert.equal(track.options.deviceId, 'mic-1');
+  assert.equal(track.processor?.name, 'goccord-mic');
+
+  assert.equal(await service.setNoiseMode('off'), 'off');
+  assert.equal(track.processor, null);
+  assert.equal(track.options.echoCancellation, false);
+  assert.equal(track.deviceId, 'mic-1');
+
+  assert.equal(await service.setNoiseMode('browser'), 'browser');
+  assert.equal(track.options.noiseSuppression, true);
+  assert.equal(track.processor?.name, 'goccord-mic');
+  await service.disconnect();
 });
 
 test('a saved 200 percent volume boosts through gain and survives deafen', async () => {

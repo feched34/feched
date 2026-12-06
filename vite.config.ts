@@ -38,7 +38,6 @@ export default defineConfig(({ mode }) => ({
       output: {
         manualChunks: {
           vendor: ['react', 'react-dom'],
-          // Krisp 5 MB'tan büyük; yalnızca LiveKit Cloud'da gerektiğinde indirilsin.
           livekit: ['livekit-client'],
           ui: ['@radix-ui/react-toast', '@radix-ui/react-tooltip'],
         },
@@ -60,7 +59,6 @@ export default defineConfig(({ mode }) => ({
       'react',
       'react-dom',
       'livekit-client',
-      '@livekit/krisp-noise-filter',
       '@tsparticles/react',
       'tsparticles',
     ],

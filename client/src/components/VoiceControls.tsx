@@ -3,6 +3,7 @@ import { Button } from './ui/button';
 import { Mic, MicOff, Headphones, VolumeX, Wifi, WifiOff, ChevronDown, Keyboard } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { apiRequest } from '../lib/queryClient';
+import { NOISE_MODES, type NoiseMode } from '../lib/noise-processor';
 
 interface AudioDevice {
   deviceId: string;
@@ -25,6 +26,8 @@ interface VoiceControlsProps {
   switchOutputDevice?: (deviceId: string) => void;
   pttKey?: string;
   setPTTKey?: (key: string) => void;
+  noiseMode?: NoiseMode;
+  setNoiseMode?: (mode: NoiseMode) => void;
 }
 
 function formatKeyCode(code: string): string {
@@ -52,7 +55,7 @@ function formatKeyCode(code: string): string {
 const VoiceControls: React.FC<VoiceControlsProps> = memo(({
   isMuted, isDeafened, toggleMute, toggleDeafen, pttEnabled = false, togglePTT, isPTTActive = false,
   audioDevices, audioOutputDevices, selectedAudioDevice, selectedOutputDevice,
-  switchAudioDevice, switchOutputDevice, pttKey = 'Space', setPTTKey
+  switchAudioDevice, switchOutputDevice, pttKey = 'Space', setPTTKey, noiseMode, setNoiseMode
 }) => {
   const [ping, setPing] = useState<number | null>(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -338,6 +341,25 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                 {d.label || `Mikrofon ${d.deviceId.slice(0, 6)}`}
               </button>
             ))}
+            {setNoiseMode && (
+              <>
+                <p className="text-[10px] text-[#9aa7d0] px-2 pt-3 pb-1 uppercase tracking-wider font-semibold border-t border-[#262c47] mt-2">Gürültü Engelleme</p>
+                {NOISE_MODES.map((m) => (
+                  <button
+                    key={m.value}
+                    onClick={() => setNoiseMode(m.value)}
+                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] transition-all flex items-baseline justify-between gap-2 ${
+                      m.value === noiseMode
+                        ? 'bg-[#2ec8fa15] text-[#2ec8fa]'
+                        : 'text-[#e8ecff] hover:bg-[#ffffff08]'
+                    }`}
+                  >
+                    <span>{m.label}</span>
+                    <span className="text-[9px] text-[#9aa7d0] truncate">{m.hint}</span>
+                  </button>
+                ))}
+              </>
+            )}
           </div>
         )}
 

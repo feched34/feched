@@ -88,13 +88,15 @@ function livekitConnectSources(): string {
 export function securityHeaders() {
   const contentSecurityPolicy = [
     "default-src 'self'",
-    "script-src 'self' 'wasm-unsafe-eval' https://www.youtube.com",
+    // blob: DeepFilterNet3'ün ses işleme modülü (AudioWorklet) için gerekli.
+    "script-src 'self' 'wasm-unsafe-eval' blob: https://www.youtube.com",
     "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' data: https://fonts.gstatic.com",
     "img-src 'self' data: blob: https://*.ytimg.com https://*.ggpht.com",
     "media-src 'self' blob: https://res.cloudinary.com",
-    `connect-src 'self' https://res.cloudinary.com ${livekitConnectSources()}`.trim(),
+    // cdn.mezon.ai: DeepFilterNet3 modeli ve wasm dosyası buradan indirilir.
+    `connect-src 'self' https://res.cloudinary.com https://cdn.mezon.ai ${livekitConnectSources()}`.trim(),
     "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
     "object-src 'none'",
     "base-uri 'self'",

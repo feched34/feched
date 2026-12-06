@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { VoiceChatService } from '@/lib/livekit';
+import { savedNoiseMode, saveNoiseMode, type NoiseMode } from '@/lib/noise-processor';
 import { apiRequest } from '@/lib/queryClient';
 import { setSessionToken } from '@/lib/server-url';
 import { toast } from '@/hooks/use-toast';
@@ -27,6 +28,7 @@ export interface VoiceChatState {
   audioOutputDevices: MediaDeviceInfo[];
   selectedAudioDevice: string;
   selectedOutputDevice: string;
+  noiseMode: NoiseMode;
 }
 
 // Tarayıcı ve sunucu hatalarını kullanıcının anlayacağı dile çevirir.
@@ -67,6 +69,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     audioOutputDevices: [],
     selectedAudioDevice: '',
     selectedOutputDevice: '',
+    noiseMode: savedNoiseMode(),
   });
 
   const voiceChatRef = useRef<VoiceChatService | null>(null);
@@ -350,6 +353,24 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     }
   }, []);
 
+  // Gürültü engelleme modu; görüşme dışında da seçilebilir, sonraki bağlantıda uygulanır.
+  const setNoiseMode = useCallback(async (mode: NoiseMode) => {
+    setState(prev => ({ ...prev, noiseMode: mode }));
+    if (!voiceChatRef.current) {
+      saveNoiseMode(mode);
+      return;
+    }
+    try {
+      const applied = await voiceChatRef.current.setNoiseMode(mode);
+      if (applied !== mode) {
+        setState(prev => ({ ...prev, noiseMode: applied }));
+        toast({ title: 'Gürültü engelleme yüklenemedi', description: 'Şimdilik standart filtre kullanılıyor.' });
+      }
+    } catch (error) {
+      console.error('Error switching noise mode:', error);
+    }
+  }, []);
+
   // Çıkış cihazı değiştirme
   const switchOutputDevice = useCallback(async (deviceId: string) => {
     try {
@@ -398,9 +419,10 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     setPTTKey,
     switchAudioDevice,
     switchOutputDevice,
+    setNoiseMode,
     setParticipantVolume,
     loadAudioDevices,
-  }), [state, connect, disconnect, toggleMute, toggleDeafen, togglePTT, setPTTKey, switchAudioDevice, switchOutputDevice, setParticipantVolume, loadAudioDevices]);
+  }), [state, connect, disconnect, toggleMute, toggleDeafen, togglePTT, setPTTKey, switchAudioDevice, switchOutputDevice, setNoiseMode, setParticipantVolume, loadAudioDevices]);
 
   return returnValue;
 }
