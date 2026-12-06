@@ -9,9 +9,10 @@ const result = await build({
     build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|deepfilternet3-noise-filter|\.\/dpdfnet)$/ }, args => ({ path: args.path, namespace: 'fake' }));
     build.onLoad({ filter: /.*/, namespace: 'fake' }, args => ({ contents: args.path === 'livekit-client' ? `
       export class RemoteParticipant {}
-      export const Track = { Kind: { Audio: 'audio' } };
+      export const Track = { Kind: { Audio: 'audio', Video: 'video' }, Source: { ScreenShare: 'screen_share' } };
       export const ConnectionState = { Connected: 'connected' };
-      export const RoomEvent = Object.fromEntries(['ParticipantConnected','ParticipantDisconnected','ConnectionStateChanged','Reconnecting','Reconnected','TrackSubscribed','TrackUnsubscribed','AudioPlaybackStatusChanged','TrackMuted','TrackUnmuted','Disconnected'].map(key => [key,key]));
+      export const DisconnectReason = { PARTICIPANT_REMOVED: 4 };
+      export const RoomEvent = Object.fromEntries(['ParticipantConnected','ParticipantDisconnected','ConnectionStateChanged','Reconnecting','Reconnected','TrackSubscribed','TrackUnsubscribed','AudioPlaybackStatusChanged','TrackMuted','TrackUnmuted','Disconnected','LocalTrackPublished','LocalTrackUnpublished','ConnectionQualityChanged'].map(key => [key,key]));
       export class Room {
         handlers = new Map(); remoteParticipants = new Map();
         localParticipant = { publishTrack: async () => {}, unpublishTrack: async () => {}, setMicrophoneEnabled: async () => {} };
@@ -59,7 +60,8 @@ test('noise mode picks capture options and processor, also mid-call', async () =
   assert.equal(track.processor?.name, 'goccord-mic');
 
   assert.equal(await service.setNoiseMode('off'), 'off');
-  assert.equal(track.processor, null);
+  // Kapalıda da işlemci kalır: yalnızca seviye göstergesi ve ses eşiği için.
+  assert.equal(track.processor?.name, 'goccord-mic');
   assert.equal(track.options.echoCancellation, false);
   assert.equal(track.deviceId, 'mic-1');
 
@@ -121,4 +123,15 @@ test('deafening also mutes audio tracks subscribed later', async () => {
     assert.equal(volume, 0);
     await service.disconnect();
   } finally { globalThis.document = original; }
+});
+
+test('being removed by the room owner is reported, other disconnects are not', async () => {
+  const service = new VoiceChatService();
+  let kicked = 0;
+  await service.connect({ token: 'fake', wsUrl: 'ws://test', onKicked: () => { kicked++; } });
+  service.room.handlers.get('Disconnected')(1);
+  assert.equal(kicked, 0);
+  service.room.handlers.get('Disconnected')(4);
+  assert.equal(kicked, 1);
+  await service.disconnect();
 });

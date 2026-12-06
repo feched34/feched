@@ -10,6 +10,9 @@ import {
   RemoteTrack,
   Track,
   RemoteAudioTrack,
+  DisconnectReason,
+  VideoTrack,
+  Participant,
 } from 'livekit-client';
 import { playbackLevels, savedVolume, saveVolume, clampVolume } from './volume';
 import { MicProcessor, captureOptions, savedNoiseMode, saveNoiseMode, type NoiseMode } from './noise-processor';
@@ -24,7 +27,19 @@ export interface VoiceChatOptions {
   onReconnecting?: () => void;
   onReconnected?: () => void;
   onTrackMuteChanged?: () => void;
+  onKicked?: () => void;
+  onVideoChanged?: () => void;
+  onConnectionQualityChanged?: () => void;
 }
+
+export type VideoTile = {
+  key: string;
+  identity: string;
+  name: string;
+  isLocal: boolean;
+  source: 'camera' | 'screen';
+  track: VideoTrack;
+};
 
 export class VoiceChatService {
   private room: Room;
@@ -71,13 +86,17 @@ export class VoiceChatService {
       // Event listener'ları temizle (varsa)
       this.removeAllListeners();
 
+      // Görüntü: kamera ve ekran paylaşımı yayınları değiştiğinde arayüz yenilenir.
+      const videoChanged = () => options.onVideoChanged?.();
+
       // Participant connected/disconnected
       if (options.onParticipantConnected) {
         this.room.on(RoomEvent.ParticipantConnected, options.onParticipantConnected);
       }
-      if (options.onParticipantDisconnected) {
-        this.room.on(RoomEvent.ParticipantDisconnected, options.onParticipantDisconnected);
-      }
+      this.room.on(RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
+        options.onParticipantDisconnected?.(participant);
+        videoChanged();
+      });
 
       // Connection state
       this.room.on(RoomEvent.ConnectionStateChanged, (state: ConnectionState) => {
@@ -108,6 +127,7 @@ export class VoiceChatService {
           document.body.appendChild(element);
           this.applyVolume(track as RemoteAudioTrack, participant?.identity);
         }
+        if (track.kind === Track.Kind.Video) videoChanged();
       });
 
       this.room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
@@ -115,6 +135,7 @@ export class VoiceChatService {
           this.removeBoost(track as RemoteAudioTrack);
           track.detach().forEach(el => el.remove());
         }
+        if (track.kind === Track.Kind.Video) videoChanged();
       });
 
       // Handle browser autoplay policy
@@ -144,14 +165,22 @@ export class VoiceChatService {
       // Track mute/unmute - diğer kişiler susturduğunda anlık görünsün
       this.room.on(RoomEvent.TrackMuted, () => {
         options.onTrackMuteChanged?.();
+        videoChanged();
       });
       this.room.on(RoomEvent.TrackUnmuted, () => {
         options.onTrackMuteChanged?.();
+        videoChanged();
       });
+
+      this.room.on(RoomEvent.LocalTrackPublished, videoChanged);
+      this.room.on(RoomEvent.LocalTrackUnpublished, videoChanged);
+
+      this.room.on(RoomEvent.ConnectionQualityChanged, () => options.onConnectionQualityChanged?.());
 
       // Disconnected event
       this.room.on(RoomEvent.Disconnected, (reason) => {
         console.log('📴 LiveKit disconnected, reason:', reason);
+        if (reason === DisconnectReason.PARTICIPANT_REMOVED) options.onKicked?.();
       });
 
       await this.room.connect(options.wsUrl, options.token);
@@ -255,7 +284,7 @@ export class VoiceChatService {
   // filtresine geri dönülür. Hangi modun gerçekten çalıştığını döndürür.
   private async applyNoiseProcessor(): Promise<NoiseMode> {
     const track = this.audioTrack;
-    if (!track || this.noiseMode === 'off') return this.noiseMode;
+    if (!track) return this.noiseMode;
     try {
       await track.setProcessor(new MicProcessor(this.noiseMode));
       return this.noiseMode;
@@ -371,6 +400,48 @@ export class VoiceChatService {
     this.boostLimiter = null;
     await this.room.disconnect();
     this.localParticipant = null;
+  }
+
+  // Mikrofon testi için filtreden geçmiş ses (yoksa ham mikrofon).
+  getMonitorTrack(): MediaStreamTrack | undefined {
+    const processed = (this.audioTrack?.getProcessor() as { processedTrack?: MediaStreamTrack } | undefined)?.processedTrack;
+    return processed ?? this.audioTrack?.mediaStreamTrack;
+  }
+
+  // Kamera ve ekran paylaşımı. Ekran paylaşımında sistem sesi de gönderilir.
+  async setCameraEnabled(enabled: boolean): Promise<boolean> {
+    await this.room.localParticipant.setCameraEnabled(enabled, { resolution: { width: 1280, height: 720, frameRate: 30 } });
+    return this.room.localParticipant.isCameraEnabled;
+  }
+
+  async setScreenShareEnabled(enabled: boolean): Promise<boolean> {
+    await this.room.localParticipant.setScreenShareEnabled(enabled, {
+      audio: true,
+      resolution: { width: 1920, height: 1080, frameRate: 30 },
+      contentHint: 'detail',
+    });
+    return this.room.localParticipant.isScreenShareEnabled;
+  }
+
+  getVideoTiles(): VideoTile[] {
+    const tiles: VideoTile[] = [];
+    const add = (p: Participant, isLocal: boolean) => {
+      p.trackPublications.forEach(pub => {
+        if (pub.kind !== Track.Kind.Video || !pub.track || pub.isMuted) return;
+        tiles.push({
+          key: `${p.identity}:${pub.trackSid}`,
+          identity: p.identity,
+          name: p.name || p.identity,
+          isLocal,
+          source: pub.source === Track.Source.ScreenShare ? 'screen' : 'camera',
+          track: pub.track as VideoTrack,
+        });
+      });
+    };
+    add(this.room.localParticipant, true);
+    this.room.remoteParticipants.forEach(p => add(p, false));
+    // Ekran paylaşımları önce gösterilir.
+    return tiles.sort((a, b) => (a.source === b.source ? 0 : a.source === 'screen' ? -1 : 1));
   }
 
   async setMicrophoneEnabled(enabled: boolean): Promise<void> {

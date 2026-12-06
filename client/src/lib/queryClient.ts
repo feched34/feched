@@ -24,10 +24,12 @@ export async function apiRequest(
   // URL'yi server adresi ile birleştir
   const fullUrl = url.startsWith('http') ? url : `${SERVER_URL}${url}`;
 
+  // Dosya yüklemelerinde (FormData) içerik türünü tarayıcı kendisi koyar.
+  const isForm = typeof FormData !== 'undefined' && data instanceof FormData;
   const res = await fetch(fullUrl, {
     method,
-    headers: { ...authHeaders(), ...(data ? { "Content-Type": "application/json" } : {}) },
-    body: data ? JSON.stringify(data) : undefined,
+    headers: { ...authHeaders(), ...(data && !isForm ? { "Content-Type": "application/json" } : {}) },
+    body: isForm ? data : data ? JSON.stringify(data) : undefined,
     credentials: "include",
   });
 

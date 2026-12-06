@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { apiRequest } from '@/lib/queryClient';
 import { getWebSocketUrl } from '@/lib/server-url';
 
-interface ChatMessage {
+export interface ChatMessage {
   id: string;
   user: {
     id: string;
@@ -11,17 +11,20 @@ interface ChatMessage {
   };
   content: string;
   createdAt: string;
-  type: 'text';
+  editedAt?: string | null;
+  type: 'text' | 'image';
+  mediaUrl?: string;
 }
 
 interface UseChatSyncOptions {
   roomId: string;
   userId: string;
   userName: string;
-  onMessageReceived: (message: ChatMessage) => void;
+  onMessageReceived: (message: ChatMessage, live: boolean) => void;
   onHistoryReceived?: (messages: ChatMessage[]) => void;
+  onMessageEdited?: (message: ChatMessage) => void;
+  onMessageDeleted?: (id: string) => void;
 }
-
 
 export function useChatSync({
   roomId,
@@ -29,6 +32,8 @@ export function useChatSync({
   userName,
   onMessageReceived,
   onHistoryReceived,
+  onMessageEdited,
+  onMessageDeleted,
 }: UseChatSyncOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -37,10 +42,10 @@ export function useChatSync({
   const maxRetries = 8;
 
   // Callback ref'leri — bağımlılık array'ini temiz tutar
-  const onMessageRef = useRef(onMessageReceived);
-  const onHistoryRef = useRef(onHistoryReceived);
-  useEffect(() => { onMessageRef.current = onMessageReceived; }, [onMessageReceived]);
-  useEffect(() => { onHistoryRef.current = onHistoryReceived; }, [onHistoryReceived]);
+  const handlers = useRef({ onMessageReceived, onHistoryReceived, onMessageEdited, onMessageDeleted });
+  useEffect(() => {
+    handlers.current = { onMessageReceived, onHistoryReceived, onMessageEdited, onMessageDeleted };
+  }, [onMessageReceived, onHistoryReceived, onMessageEdited, onMessageDeleted]);
 
   const connect = useCallback(() => {
     if (isUnmountedRef.current) return;
@@ -52,11 +57,9 @@ export function useChatSync({
       wsRef.current = null;
     }
 
-    const wsUrl = getWebSocketUrl(roomId, userId);
-
     let ws: WebSocket;
     try {
-      ws = new WebSocket(wsUrl);
+      ws = new WebSocket(getWebSocketUrl(roomId, userId));
     } catch (err) {
       console.error('💬 Cannot create WebSocket:', err);
       return;
@@ -65,29 +68,19 @@ export function useChatSync({
     wsRef.current = ws;
 
     ws.onopen = () => {
-      console.log('💬 Chat WS connected');
       retryCountRef.current = 0;
       // join_room mesajı gönder — history ve state'i al
-      ws.send(JSON.stringify({
-        type: 'join_room',
-        roomId,
-        userId,
-        userName,
-      }));
+      ws.send(JSON.stringify({ type: 'join_room', roomId, userId, userName }));
     };
 
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-
-        if (data.type === 'chat_message') {
-          onMessageRef.current(data.message as ChatMessage);
-        }
-
-        if (data.type === 'chat_history' && onHistoryRef.current) {
-          console.log('💬 Received chat history:', data.messages?.length, 'messages');
-          onHistoryRef.current(data.messages as ChatMessage[]);
-        }
+        const h = handlers.current;
+        if (data.type === 'chat_message') h.onMessageReceived(data.message as ChatMessage, true);
+        if (data.type === 'chat_history') h.onHistoryReceived?.(data.messages as ChatMessage[]);
+        if (data.type === 'chat_message_edited') h.onMessageEdited?.(data.message as ChatMessage);
+        if (data.type === 'chat_message_deleted') h.onMessageDeleted?.(String(data.id));
         // pong / diğer mesajları yoksay
       } catch (err) {
         console.error('💬 WS message parse error:', err);
@@ -98,29 +91,41 @@ export function useChatSync({
       console.error('💬 Chat WS error:', err);
     };
 
-    ws.onclose = (event) => {
+    ws.onclose = () => {
       if (isUnmountedRef.current) return;
-      console.warn('💬 Chat WS closed:', event.code, event.reason);
-
       if (retryCountRef.current < maxRetries) {
         retryCountRef.current++;
         const delay = Math.min(1000 * Math.pow(2, retryCountRef.current - 1), 15000);
-        console.log(`💬 Retrying WS in ${delay}ms (attempt ${retryCountRef.current}/${maxRetries})`);
         reconnectTimerRef.current = setTimeout(connect, delay);
       }
     };
   }, [roomId, userId, userName]);
 
+  const base = `/api/chat/${encodeURIComponent(roomId)}`;
+
   const sendMessage = useCallback(async (content: string) => {
-    const response = await apiRequest('POST', `/api/chat/${encodeURIComponent(roomId)}/messages`, {
-      content,
-    });
+    const response = await apiRequest('POST', `${base}/messages`, { content });
     const result = await response.json();
-    // A disconnected sender still sees the acknowledged message.
-    if (result.chatMessage) onMessageRef.current(result.chatMessage);
-  }, [roomId]);
+    // Bağlantısı kopmuş gönderen de onaylanan mesajını görür.
+    if (result.chatMessage) handlers.current.onMessageReceived(result.chatMessage, false);
+  }, [base]);
 
+  const sendImage = useCallback(async (file: File) => {
+    const form = new FormData();
+    form.append('image', file);
+    const response = await apiRequest('POST', `${base}/image`, form);
+    const result = await response.json();
+    if (result.chatMessage) handlers.current.onMessageReceived(result.chatMessage, false);
+  }, [base]);
 
+  const editMessage = useCallback(async (id: string, content: string) => {
+    await apiRequest('PATCH', `${base}/messages/${encodeURIComponent(id)}`, { content });
+  }, [base]);
+
+  const deleteMessage = useCallback(async (id: string) => {
+    await apiRequest('DELETE', `${base}/messages/${encodeURIComponent(id)}`);
+    handlers.current.onMessageDeleted?.(id);
+  }, [base]);
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -137,5 +142,5 @@ export function useChatSync({
     };
   }, [connect]);
 
-  return { sendMessage };
+  return { sendMessage, sendImage, editMessage, deleteMessage };
 }

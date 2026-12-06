@@ -4,6 +4,7 @@ import { Mic, MicOff, Headphones, VolumeX, Wifi, WifiOff, ChevronDown, Keyboard 
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { apiRequest } from '../lib/queryClient';
 import { NOISE_MODES, type NoiseMode } from '../lib/noise-processor';
+import MicSettings from './MicSettings';
 
 interface AudioDevice {
   deviceId: string;
@@ -28,6 +29,7 @@ interface VoiceControlsProps {
   setPTTKey?: (key: string) => void;
   noiseMode?: NoiseMode;
   setNoiseMode?: (mode: NoiseMode) => void;
+  getMonitorTrack?: () => MediaStreamTrack | undefined;
 }
 
 function formatKeyCode(code: string): string {
@@ -55,7 +57,7 @@ function formatKeyCode(code: string): string {
 const VoiceControls: React.FC<VoiceControlsProps> = memo(({
   isMuted, isDeafened, toggleMute, toggleDeafen, pttEnabled = false, togglePTT, isPTTActive = false,
   audioDevices, audioOutputDevices, selectedAudioDevice, selectedOutputDevice,
-  switchAudioDevice, switchOutputDevice, pttKey = 'Space', setPTTKey, noiseMode, setNoiseMode
+  switchAudioDevice, switchOutputDevice, pttKey = 'Space', setPTTKey, noiseMode, setNoiseMode, getMonitorTrack
 }) => {
   const [ping, setPing] = useState<number | null>(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -326,7 +328,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
 
         {/* ── Mikrofon Giriş Cihazı Dropdown ── */}
         {openDropdown === 'mic' && hasInputDevices && (
-          <div className="absolute bottom-full left-0 mb-2 w-64 bg-[#12162a] border border-[#262c47] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
+          <div className="absolute bottom-full left-0 mb-2 w-64 max-h-[70vh] overflow-y-auto scrollbar-thin bg-[#12162a] border border-[#262c47] rounded-xl shadow-2xl p-2 z-50 animate-fadeUp">
             <p className="text-[10px] text-[#9aa7d0] px-2 py-1 uppercase tracking-wider font-semibold">Giriş Aygıtı</p>
             {audioDevices!.map((d) => (
               <button
@@ -360,6 +362,7 @@ const VoiceControls: React.FC<VoiceControlsProps> = memo(({
                 ))}
               </>
             )}
+            <MicSettings getMonitorTrack={getMonitorTrack} />
           </div>
         )}
 

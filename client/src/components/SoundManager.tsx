@@ -3,6 +3,7 @@ import { Button } from './ui/button';
 import { Slider } from './ui/slider';
 import { toast } from '../hooks/use-toast';
 import { useSoundSync } from '../hooks/use-sound-sync';
+import { apiRequest } from '../lib/queryClient';
 import {
   FileAudio, Upload, Play, Pause, Trash2, Keyboard, Volume2, Loader2, ChevronDown, ChevronUp
 } from 'lucide-react';
@@ -88,9 +89,10 @@ interface SoundManagerProps {
   roomId?: string;
   userId?: string;
   isDeafened?: boolean;
+  isOwner?: boolean;
 }
 
-const SoundManager: React.FC<SoundManagerProps> = memo(({ currentUser, roomId, userId, isDeafened }) => {
+const SoundManager: React.FC<SoundManagerProps> = memo(({ currentUser, roomId, userId, isDeafened, isOwner = false }) => {
   const [sounds, setSounds] = useState<Sound[]>([]);
   const [playingSounds, setPlayingSounds] = useState<Set<string>>(new Set());
   const [isListening, setIsListening] = useState(false);
@@ -99,6 +101,8 @@ const SoundManager: React.FC<SoundManagerProps> = memo(({ currentUser, roomId, u
   const [expanded, setExpanded] = useState(false);
   const audioRefs = useRef<{ [key: string]: HTMLAudioElement }>({});
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Sunucudaki seslerin kimlikleri ve yükleyenleri; silme yetkisi buna göre.
+  const serverSoundsRef = useRef<Map<string, string>>(new Map());
   const playSoundRef = useRef<(soundId: string, sync?: boolean) => void>(() => {});
   const stopSoundRef = useRef<(soundId: string, sync?: boolean) => void>(() => {});
 
@@ -149,10 +153,21 @@ const SoundManager: React.FC<SoundManagerProps> = memo(({ currentUser, roomId, u
           }
           return { id: s.id, name: s.name || s.filename || 'Unknown', url: soundUrl, duration: s.duration, volume: s.volume ?? 100 };
         });
+        // Sunucudan silinen sesler (yükleyen ya da oda sahibi sildi) herkesten kalkar.
+        const previous = serverSoundsRef.current;
+        const next = new Map<string, string>(state.sounds.map((s: any) => [s.id, s.uploadedBy]));
+        const removed = Array.from(previous.keys()).filter(id => !next.has(id));
+        serverSoundsRef.current = next;
+        removed.forEach(id => {
+          audioRefs.current[id]?.pause();
+          delete audioRefs.current[id];
+          deleteSoundFromDB(id).catch(() => {});
+        });
         setSounds(prev => {
-          const ids = new Set(prev.map(s => s.id));
+          const kept = removed.length ? prev.filter(s => !removed.includes(s.id)) : prev;
+          const ids = new Set(kept.map(s => s.id));
           const newOnes = serverSounds.filter(s => !ids.has(s.id));
-          return newOnes.length > 0 ? [...prev, ...newOnes] : prev;
+          return newOnes.length > 0 || kept !== prev ? [...kept, ...newOnes] : prev;
         });
       }
     }
@@ -263,13 +278,28 @@ const SoundManager: React.FC<SoundManagerProps> = memo(({ currentUser, roomId, u
   const deleteSound = useCallback(async (soundId: string) => {
     const sound = sounds.find(s => s.id === soundId);
     if (!sound) return;
+    const uploader = serverSoundsRef.current.get(soundId);
+    if (uploader !== undefined) {
+      if (uploader !== userId && !isOwner) {
+        toast({ title: 'Silinemedi', description: 'Bu sesi yalnızca yükleyen ya da oda sahibi silebilir.', variant: 'destructive' });
+        return;
+      }
+      if (!window.confirm(`"${sound.name}" odadaki herkes için silinsin mi?`)) return;
+      try {
+        await apiRequest('DELETE', `/api/sound/${encodeURIComponent(soundId)}`);
+        serverSoundsRef.current.delete(soundId);
+      } catch {
+        toast({ title: 'Ses silinemedi', variant: 'destructive' });
+        return;
+      }
+    }
     stopSound(soundId, false);
     if (audioRefs.current[soundId]) { audioRefs.current[soundId].src = ''; delete audioRefs.current[soundId]; }
     if (sound.url.startsWith('blob:')) URL.revokeObjectURL(sound.url);
     setSounds(prev => prev.filter(s => s.id !== soundId));
     try { await deleteSoundFromDB(soundId); } catch {}
     toast({ title: "Ses silindi", description: `${sound.name} silindi` });
-  }, [sounds, stopSound]);
+  }, [sounds, stopSound, userId, isOwner]);
 
   const assignKeyToSound = useCallback((soundId: string, keyCode: string) => {
     setSounds(prev => prev.map(s => s.id === soundId ? { ...s, assignedKey: keyCode } : s));

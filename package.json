@@ -10,7 +10,7 @@
     "build": "npm run build:client && npm run build:server",
     "build:client": "vite build",
     "build:server": "esbuild server/index.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
-    "build:electron": "esbuild electron/main.ts --bundle --platform=node --packages=external --format=esm --outdir=dist-electron &&esbuild electron/preload.ts --platform=node --packages=external --format=cjs --outfile=dist-electron/preload.cjs",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=esm --external:electron --external:uiohook-napi \"--banner:js=import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);\" --outdir=dist-electron && esbuild electron/preload.ts --platform=node --packages=external --format=cjs --outfile=dist-electron/preload.cjs",
     "start": "node dist/index.js",
     "check": "tsc",
     "test": "npm run build && tsx --test tests/*.test.ts",
@@ -71,6 +71,7 @@
     "dotenv": "^16.5.0",
     "drizzle-orm": "^0.45.4",
     "drizzle-zod": "^0.8.3",
+    "electron-updater": "^6.8.11",
     "embla-carousel-react": "^8.6.0",
     "esbuild": "^0.25.0",
     "express": "^4.21.2",
@@ -134,6 +135,7 @@
   },
   "build": {
     "appId": "com.goccord.app",
+    "publish": [{ "provider": "github", "owner": "feched34", "repo": "feched" }],
     "productName": "Goccord",
     "directories": {
       "output": "release"

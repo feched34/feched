@@ -109,7 +109,7 @@ export function securityHeaders() {
     res.setHeader('X-Frame-Options', 'DENY');
     // YouTube gömülü oynatıcısı site adresini görmezse çalmayı reddediyor.
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'microphone=(self), autoplay=(self "https://www.youtube.com"), camera=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'microphone=(self), camera=(self), display-capture=(self), autoplay=(self "https://www.youtube.com"), geolocation=()');
     if (process.env.NODE_ENV === 'production') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
       res.setHeader('Content-Security-Policy', contentSecurityPolicy);

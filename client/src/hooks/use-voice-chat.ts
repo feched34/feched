@@ -1,9 +1,12 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { VoiceChatService } from '@/lib/livekit';
+import { VoiceChatService, type VideoTile } from '@/lib/livekit';
 import { savedNoiseMode, saveNoiseMode, type NoiseMode } from '@/lib/noise-processor';
 import { desktopAPI } from '@/lib/desktop';
 import { apiRequest } from '@/lib/queryClient';
-import { setSessionToken } from '@/lib/server-url';
+import { setSessionToken, getServerUrl } from '@/lib/server-url';
+import { roomAccess, saveRoomAccess, forgetRoomPassword } from '@/lib/room-access';
+
+const apiUrl = (path: string) => getServerUrl() + path;
 import { toast } from '@/hooks/use-toast';
 import type { LiveKitTokenResponse } from '@shared/schema';
 import { RemoteParticipant, LocalParticipant } from 'livekit-client';
@@ -30,6 +33,12 @@ export interface VoiceChatState {
   selectedAudioDevice: string;
   selectedOutputDevice: string;
   noiseMode: NoiseMode;
+  isOwner: boolean;
+  hasPassword: boolean;
+  passwordRequired: boolean;
+  videoTiles: VideoTile[];
+  cameraOn: boolean;
+  screenOn: boolean;
 }
 
 // Tarayıcı ve sunucu hatalarını kullanıcının anlayacağı dile çevirir.
@@ -71,6 +80,12 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     selectedAudioDevice: '',
     selectedOutputDevice: '',
     noiseMode: savedNoiseMode(),
+    isOwner: false,
+    hasPassword: false,
+    passwordRequired: false,
+    videoTiles: [],
+    cameraOn: false,
+    screenOn: false,
   });
 
   const voiceChatRef = useRef<VoiceChatService | null>(null);
@@ -90,6 +105,18 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
         setState(prev => ({ ...prev, participants: [...updatedParticipants] }));
       });
     }
+  }, []);
+
+  const updateVideo = useCallback(() => {
+    const service = voiceChatRef.current;
+    if (!service) return;
+    const videoTiles = service.getVideoTiles();
+    setState(prev => ({
+      ...prev,
+      videoTiles,
+      cameraOn: videoTiles.some(t => t.isLocal && t.source === 'camera'),
+      screenOn: videoTiles.some(t => t.isLocal && t.source === 'screen'),
+    }));
   }, []);
 
   const startDurationTimer = useCallback(() => {
@@ -133,14 +160,30 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     }
   }, []);
 
-  const connect = useCallback(async () => {
+  const connect = useCallback(async (password?: string) => {
     if (state.isConnecting || state.isConnected) return;
 
-    setState(prev => ({ ...prev, isConnecting: true, connectionError: null }));
+    setState(prev => ({ ...prev, isConnecting: true, connectionError: null, passwordRequired: false }));
 
     try {
-      const response = await apiRequest('POST', '/api/auth', { nickname, roomName });
-      const { token, wsUrl, sessionToken }: LiveKitTokenResponse = await response.json();
+      const access = roomAccess(roomName);
+      const usedPassword = password ?? access.password;
+      const response = await fetch(apiUrl('/api/auth'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname, roomName, password: usedPassword || undefined, ownerKey: access.ownerKey }),
+      });
+      if (response.status === 401) {
+        // Şifreli oda: sayfa şifre sorar; kayıtlı şifre artık geçmiyorsa unutulur.
+        forgetRoomPassword(roomName);
+        const body = await response.json().catch(() => ({}));
+        setState(prev => ({ ...prev, isConnecting: false, passwordRequired: true, connectionError: body.message || 'Bu oda şifreli.' }));
+        return;
+      }
+      if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
+      const { token, wsUrl, sessionToken, ownerKey, isOwner, hasPassword }: LiveKitTokenResponse = await response.json();
+      saveRoomAccess(roomName, { ...(ownerKey ? { ownerKey } : {}), ...(usedPassword && hasPassword ? { password: usedPassword } : {}) });
+      setState(prev => ({ ...prev, isOwner, hasPassword }));
       setSessionToken(sessionToken);
 
       voiceChatRef.current = new VoiceChatService();
@@ -156,7 +199,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
           if (connectionState === 'disconnected') {
             stopDurationTimer();
             // Bilinçli çıkışta dinleyiciler önce kaldırıldığı için buraya yalnızca kopmada gelinir.
-            setState(prev => ({ ...prev, isReconnecting: false, participants: [], connectionError: 'Ses bağlantısı koptu. Tekrar bağlanabilirsin.' }));
+            setState(prev => ({ ...prev, isReconnecting: false, participants: [], videoTiles: [], cameraOn: false, screenOn: false, connectionError: 'Ses bağlantısı koptu. Tekrar bağlanabilirsin.' }));
           }
           if (isConnected) {
             startDurationTimer();
@@ -173,6 +216,12 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
         onTrackMuteChanged: () => {
           // Diger kisiler mic actığında/kapattığında katılımcı listesini güncelle
           updateParticipants();
+        },
+        onVideoChanged: () => updateVideo(),
+        onConnectionQualityChanged: () => updateParticipants(),
+        onKicked: () => {
+          stopDurationTimer();
+          setState(prev => ({ ...prev, isConnected: false, isReconnecting: false, participants: [], videoTiles: [], cameraOn: false, screenOn: false, connectionError: 'Oda sahibi seni odadan çıkardı.' }));
         },
         onError: (error) => {
           setState(prev => ({ ...prev, connectionError: describeConnectionError(error), isConnecting: false }));
@@ -208,9 +257,9 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
       voiceChatRef.current = null;
       stopDurationTimer();
       setSessionToken('');
-      setState(prev => ({ ...prev, isConnecting: false, isConnected: false, isReconnecting: false, participants: [], connectionError: describeConnectionError(error) }));
+      setState(prev => ({ ...prev, isConnecting: false, isConnected: false, isReconnecting: false, participants: [], videoTiles: [], cameraOn: false, screenOn: false, connectionError: describeConnectionError(error) }));
     }
-  }, [nickname, roomName, state.isConnecting, state.isConnected, state.selectedAudioDevice, updateParticipants, startDurationTimer, stopDurationTimer, loadAudioDevices]);
+  }, [nickname, roomName, state.isConnecting, state.isConnected, state.selectedAudioDevice, updateParticipants, startDurationTimer, stopDurationTimer, loadAudioDevices, updateVideo]);
 
   const disconnect = useCallback(async () => {
     if (voiceChatRef.current) {
@@ -234,7 +283,7 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
       isDeafened: false,
       isPTTActive: false,
       pttEnabled: false,
-      participants: [],
+      participants: [], videoTiles: [], cameraOn: false, screenOn: false,
       connectionError: null
     }));
   }, [stopDurationTimer]);
@@ -387,6 +436,44 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     }
   }, []);
 
+  // Kamera ve ekran paylaşımı. Kullanıcı ekran seçimini iptal ederse sessizce geçilir.
+  const toggleVideo = useCallback(async (kind: 'camera' | 'screen') => {
+    const service = voiceChatRef.current;
+    if (!service) return;
+    try {
+      if (kind === 'camera') await service.setCameraEnabled(!state.cameraOn);
+      else await service.setScreenShareEnabled(!state.screenOn);
+    } catch (error) {
+      if (!(error instanceof Error && error.name === 'NotAllowedError' && kind === 'screen')) {
+        toast({ title: kind === 'camera' ? 'Kamera açılamadı' : 'Ekran paylaşılamadı', description: error instanceof Error ? error.message : undefined, variant: 'destructive' });
+      }
+    }
+    updateVideo();
+  }, [state.cameraOn, state.screenOn, updateVideo]);
+  const toggleCamera = useCallback(() => toggleVideo('camera'), [toggleVideo]);
+  const toggleScreenShare = useCallback(() => toggleVideo('screen'), [toggleVideo]);
+
+  // Oda sahibi işlemleri: atma, susturma, şifre değiştirme.
+  const moderate = useCallback(async (path: string, body: object, success: string) => {
+    try {
+      await apiRequest('POST', path, body);
+      toast({ title: success });
+      return true;
+    } catch (error) {
+      toast({ title: 'İşlem yapılamadı', description: describeConnectionError(error), variant: 'destructive' });
+      return false;
+    }
+  }, []);
+  const kickParticipant = useCallback((identity: string) => moderate('/api/room/kick', { identity }, 'Kişi odadan çıkarıldı'), [moderate]);
+  const muteParticipant = useCallback((identity: string) => moderate('/api/room/mute', { identity }, 'Kişinin mikrofonu kapatıldı'), [moderate]);
+  const setRoomPassword = useCallback(async (password: string | null) => {
+    const ok = await moderate('/api/room/password', { password }, password ? 'Oda şifresi ayarlandı' : 'Oda şifresi kaldırıldı');
+    if (ok) {
+      saveRoomAccess(roomName, { password: password ?? undefined });
+      setState(prev => ({ ...prev, hasPassword: Boolean(password) }));
+    }
+  }, [moderate, roomName]);
+
   // Çıkış cihazı değiştirme
   const switchOutputDevice = useCallback(async (deviceId: string) => {
     try {
@@ -438,7 +525,13 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     setNoiseMode,
     setParticipantVolume,
     loadAudioDevices,
-  }), [state, connect, disconnect, toggleMute, toggleDeafen, togglePTT, setPTTKey, switchAudioDevice, switchOutputDevice, setNoiseMode, setParticipantVolume, loadAudioDevices]);
+    kickParticipant,
+    muteParticipant,
+    setRoomPassword,
+    toggleCamera,
+    toggleScreenShare,
+    getService: () => voiceChatRef.current,
+  }), [state, connect, disconnect, toggleMute, toggleDeafen, togglePTT, setPTTKey, switchAudioDevice, switchOutputDevice, setNoiseMode, setParticipantVolume, loadAudioDevices, kickParticipant, muteParticipant, setRoomPassword, toggleCamera, toggleScreenShare]);
 
   return returnValue;
 }

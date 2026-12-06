@@ -37,6 +37,32 @@ export function captureOptions(mode: NoiseMode) {
   };
 }
 
+// Ses eşiği (ses aktivasyonu): mikrofon bu seviyenin altındayken karşıya ses gitmez.
+// -100 kapalı demektir.
+const THRESHOLD_KEY = 'goccord.vadThreshold';
+export const GATE_OFF = -100;
+
+export function savedGateThreshold(): number {
+  try {
+    const value = Number(localStorage.getItem(THRESHOLD_KEY));
+    if (Number.isFinite(value) && value <= 0 && value >= GATE_OFF && localStorage.getItem(THRESHOLD_KEY) !== null) return value;
+  } catch {}
+  return GATE_OFF;
+}
+
+let gateThreshold = savedGateThreshold();
+export function setGateThreshold(db: number): void {
+  gateThreshold = Math.max(GATE_OFF, Math.min(0, Math.round(db)));
+  try { localStorage.setItem(THRESHOLD_KEY, String(gateThreshold)); } catch {}
+}
+
+// Son ölçülen mikrofon seviyesi (dBFS, filtreden sonra). Seviye göstergesi bunu okur.
+let micLevelDb = GATE_OFF;
+let gateOpen = true;
+export function micLevel(): { db: number; open: boolean } {
+  return { db: micLevelDb, open: gateOpen };
+}
+
 let rnnoiseBinary: Promise<ArrayBuffer> | null = null;
 
 async function createRnnoiseNode(ctx: AudioContext): Promise<AudioNode & { destroy(): void }> {
@@ -79,6 +105,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private source: MediaStreamAudioSourceNode | null = null;
   private filter: (AudioNode & { destroy(): void }) | null = null;
   private nodes: AudioNode[] = [];
+  private meterTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly mode: NoiseMode) {}
 
@@ -111,11 +138,17 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
         threshold: -3, knee: 0, ratio: 20, attack: 0.001, release: 0.1,
       });
       const destination = ctx.createMediaStreamDestination();
+      const gate = new GainNode(ctx, { gain: 1 });
+      const analyser = new AnalyserNode(ctx, { fftSize: 1024 });
 
       this.source = ctx.createMediaStreamSource(new MediaStream([track]));
-      const chain: AudioNode[] = [this.source, ...(this.filter ? [this.filter] : []), highpass, compressor, makeup, limiter, destination];
+      const shaping = this.mode === 'off' ? [] : [highpass, compressor, makeup, limiter];
+      const chain: AudioNode[] = [this.source, ...(this.filter ? [this.filter] : []), ...shaping, gate, destination];
       for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
-      this.nodes = chain;
+      // Seviye kapıdan önce ölçülür; kapı kapalıyken de gösterge oynar.
+      chain[chain.length - 3].connect(analyser);
+      this.nodes = [...chain, analyser];
+      this.startMeter(ctx, analyser, gate);
 
       await ctx.resume().catch(() => {});
       this.processedTrack = destination.stream.getAudioTracks()[0];
@@ -164,7 +197,31 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
   }
 
+  private startMeter(ctx: AudioContext, analyser: AnalyserNode, gate: GainNode): void {
+    const samples = new Float32Array(analyser.fftSize);
+    let lastLoud = 0;
+    this.meterTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      const db = 10 * Math.log10(sum / samples.length + 1e-10);
+      micLevelDb = Math.max(GATE_OFF, db);
+      const now = performance.now();
+      if (gateThreshold <= GATE_OFF || db >= gateThreshold) lastLoud = now;
+      // Sözcük sonları kesilmesin diye kapı 350 ms geç kapanır.
+      const open = now - lastLoud < 350;
+      if (open !== gateOpen) {
+        gateOpen = open;
+        gate.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.005 : 0.04);
+      }
+    }, 20);
+  }
+
   private async teardown(): Promise<void> {
+    if (this.meterTimer) clearInterval(this.meterTimer);
+    this.meterTimer = null;
+    micLevelDb = GATE_OFF;
+    gateOpen = true;
     this.nodes.forEach(n => { try { n.disconnect(); } catch {} });
     this.nodes = [];
     try { this.filter?.destroy(); } catch {}

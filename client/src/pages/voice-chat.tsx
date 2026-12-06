@@ -1,14 +1,16 @@
 import { useState, useEffect, useMemo, useCallback, useRef, memo, type ReactNode } from 'react';
-import { LocalParticipant, RemoteParticipant } from 'livekit-client';
+import { LocalParticipant, RemoteParticipant, ConnectionQuality, type Participant } from 'livekit-client';
 import { useVoiceChat } from '@/hooks/use-voice-chat';
 import ChatBox from '@/components/ChatBox';
 import MusicPlayer from '@/components/music/MusicPlayer';
 import SoundManager from '@/components/SoundManager';
 import VoiceControls from '@/components/VoiceControls';
 import { DesktopAppCard, DesktopAppButton } from '@/components/DesktopAppPromo';
+import VideoStage from '@/components/VideoStage';
+import { PasswordPrompt, RoomSettings } from '@/components/RoomDialogs';
 import { LoadingOverlay } from '@/components/ui/loading-overlay';
 import { ErrorModal } from '@/components/ui/error-modal';
-import { Volume2, Mic, MicOff, VolumeX, Headphones, LogOut, MessageCircle, Music, Users, Server, X, ChevronRight, ChevronDown, Link2, Check } from 'lucide-react';
+import { Volume2, Mic, MicOff, VolumeX, Headphones, LogOut, MessageCircle, Music, Users, Server, X, ChevronRight, ChevronDown, Link2, Check, Crown, UserX, Lock, Video, VideoOff, MonitorUp, MonitorX } from 'lucide-react';
 import { Slider } from '@/components/ui/slider';
 import { toast } from '@/hooks/use-toast';
 import { DEFAULT_PARTICIPANT_VOLUME, MAX_PARTICIPANT_VOLUME, savedVolume } from '@/lib/volume';
@@ -77,6 +79,30 @@ function AuthCard({ logoSize, children }: { logoSize: 'lg' | 'md'; children: Rea
   );
 }
 
+function isRoomOwner(participant: Participant): boolean {
+  try { return Boolean(participant.metadata && JSON.parse(participant.metadata).owner); } catch { return false; }
+}
+
+// Bağlantı kalitesi: LiveKit'in paket kaybı ve gecikme ölçümünden üç çubuk.
+const QUALITY: Record<string, { bars: number; color: string; label: string }> = {
+  [ConnectionQuality.Excellent]: { bars: 3, color: 'bg-green-400', label: 'Bağlantı çok iyi' },
+  [ConnectionQuality.Good]: { bars: 2, color: 'bg-[#eac073]', label: 'Bağlantı iyi' },
+  [ConnectionQuality.Poor]: { bars: 1, color: 'bg-red-400', label: 'Bağlantı zayıf' },
+  [ConnectionQuality.Lost]: { bars: 0, color: 'bg-red-400', label: 'Bağlantı koptu' },
+};
+
+function QualityBars({ quality }: { quality: ConnectionQuality }) {
+  const info = QUALITY[quality];
+  if (!info) return null;
+  return (
+    <span className="flex items-end gap-[2px] h-3 flex-shrink-0" title={info.label} role="img" aria-label={info.label}>
+      {[1, 2, 3].map(level => (
+        <span key={level} className={`w-[3px] rounded-sm ${level <= info.bars ? info.color : 'bg-[#262c47]'}`} style={{ height: `${level * 4}px` }} />
+      ))}
+    </span>
+  );
+}
+
 function SpeakerAvatar({ name, isSpeaking, isMuted, isDeafened, tone }: { name: string; isSpeaking: boolean; isMuted: boolean; isDeafened?: boolean; tone: 'self' | 'other' }) {
   return (
     <div className={`relative w-9 h-9 rounded-full flex items-center justify-center font-semibold text-sm flex-shrink-0 transition-shadow ${
@@ -99,10 +125,15 @@ interface ParticipantRowProps {
   identity: string;
   isSpeaking: boolean;
   isMuted: boolean;
+  quality: ConnectionQuality;
+  isOwner: boolean;
+  canModerate: boolean;
   onVolumeChange: (identity: string, volume: number) => void;
+  onKick: (identity: string) => void;
+  onMute: (identity: string) => void;
 }
 
-const ParticipantRow = memo(({ identity, isSpeaking, isMuted, onVolumeChange }: ParticipantRowProps) => {
+const ParticipantRow = memo(({ identity, isSpeaking, isMuted, quality, isOwner, canModerate, onVolumeChange, onKick, onMute }: ParticipantRowProps) => {
   const name = displayName(identity);
   const [volume, setVolume] = useState(() => savedVolume(identity));
 
@@ -115,10 +146,32 @@ const ParticipantRow = memo(({ identity, isSpeaking, isMuted, onVolumeChange }: 
     <div className="flex flex-col gap-2 p-2.5 bg-[#0b0e1a] rounded-xl border border-[#262c47]">
       <div className="flex items-center gap-2.5 min-w-0">
         <SpeakerAvatar name={name} isSpeaking={isSpeaking} isMuted={isMuted} tone="other" />
-        <div className="flex flex-col min-w-0">
-          <span className="font-medium text-[#e8ecff] text-sm truncate">{name}</span>
+        <div className="flex flex-col min-w-0 flex-1">
+          <span className="font-medium text-[#e8ecff] text-sm truncate flex items-center gap-1">
+            {isOwner && <Crown size={12} className="text-[#eac073] flex-shrink-0" aria-label="Oda sahibi" />}
+            <span className="truncate">{name}</span>
+          </span>
           {isMuted && <span className="text-[11px] text-red-300">Mikrofon kapalı</span>}
         </div>
+        <QualityBars quality={quality} />
+        {canModerate && (
+          <div className="flex items-center gap-0.5 flex-shrink-0">
+            {!isMuted && (
+              <button type="button" onClick={() => onMute(identity)} title="Mikrofonunu kapat" aria-label={`${name} mikrofonunu kapat`} className="p-1.5 rounded-md text-[#9aa7d0] hover:text-[#eac073] hover:bg-white/5">
+                <MicOff size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => { if (window.confirm(`${name} odadan çıkarılsın mı? 15 dakika geri giremez.`)) onKick(identity); }}
+              title="Odadan çıkar"
+              aria-label={`${name} odadan çıkar`}
+              className="p-1.5 rounded-md text-[#9aa7d0] hover:text-red-300 hover:bg-red-500/10"
+            >
+              <UserX size={13} />
+            </button>
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-2">
         <Volume2 size={13} className="text-[#9aa7d0] flex-shrink-0" aria-hidden="true" />
@@ -155,6 +208,8 @@ export default function VoiceChat() {
   const [pendingConnect, setPendingConnect] = useState(false);
   const [showServerPanel, setShowServerPanel] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showRoomSettings, setShowRoomSettings] = useState(false);
   const inviteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const {
@@ -183,6 +238,18 @@ export default function VoiceChat() {
     noiseMode,
     setNoiseMode,
     setParticipantVolume,
+    isOwner,
+    hasPassword,
+    passwordRequired,
+    kickParticipant,
+    muteParticipant,
+    setRoomPassword,
+    videoTiles,
+    cameraOn,
+    screenOn,
+    toggleCamera,
+    toggleScreenShare,
+    getService,
   } = useVoiceChat({ nickname, roomName: serverName || 'default-room' });
 
   // Sayfa yüklendiğinde kayıtlı kullanıcıyı ve davet linkini kontrol et.
@@ -253,10 +320,12 @@ export default function VoiceChat() {
 
   useEffect(() => {
     if (!connectionError) return;
+    // Şifreli odada hata penceresi yerine şifre sorulur.
+    if (passwordRequired) { setShowPassword(true); return; }
     setShowError(true);
     // Görüşme koptuysa boş sohbet ekranında bırakma
     setCurrentScreen(prev => (prev === 'chat' ? (getSavedUser()?.rooms?.length ? 'returning' : 'join') : prev));
-  }, [connectionError]);
+  }, [connectionError, passwordRequired]);
 
   useEffect(() => {
     if (isConnected) setCurrentScreen('chat');
@@ -278,6 +347,17 @@ export default function VoiceChat() {
   }, [connect]);
 
   const handleCloseError = useCallback(() => setShowError(false), []);
+
+  const passwordPrompt = showPassword && passwordRequired && !isConnecting ? (
+    <PasswordPrompt
+      room={serverName}
+      error={connectionError}
+      onSubmit={(password) => { setShowPassword(false); void connect(password); }}
+      onClose={() => setShowPassword(false)}
+    />
+  ) : null;
+  const getMonitorTrack = useCallback(() => getService()?.getMonitorTrack(), [getService]);
+  const canShareScreen = typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
 
   const copyInvite = useCallback(async () => {
     const link = `${window.location.origin}/?${INVITE_PARAM}=${encodeURIComponent(serverName)}`;
@@ -346,6 +426,7 @@ export default function VoiceChat() {
         </AuthCard>
         <LoadingOverlay isVisible={isConnecting} />
         <ErrorModal isVisible={showError} message={connectionError || ""} onRetry={handleRetry} onClose={handleCloseError} />
+        {passwordPrompt}
       </>
     );
   }
@@ -393,6 +474,7 @@ export default function VoiceChat() {
         </AuthCard>
         <LoadingOverlay isVisible={isConnecting} />
         <ErrorModal isVisible={showError} message={connectionError || ""} onRetry={handleRetry} onClose={handleCloseError} />
+        {passwordPrompt}
       </>
     );
   }
@@ -433,6 +515,11 @@ export default function VoiceChat() {
           <button onClick={toggleDeafen} aria-label={isDeafened ? 'Sesi aç' : 'Sessize al'} className={`lg:hidden p-2 rounded-lg hover:bg-white/5 ${isDeafened ? 'text-red-400' : 'text-[#e8ecff]'}`}>
             {isDeafened ? <VolumeX size={18} /> : <Headphones size={18} />}
           </button>
+          {isOwner && (
+            <button onClick={() => setShowRoomSettings(true)} className={`p-2 rounded-lg hover:bg-white/5 transition-colors ${hasPassword ? 'text-[#eac073]' : 'text-[#e8ecff]'}`} aria-label="Oda ayarları" title={hasPassword ? 'Oda şifreli · ayarlar' : 'Oda ayarları'}>
+              <Lock size={16} aria-hidden="true" />
+            </button>
+          )}
           <DesktopAppButton />
           <button onClick={copyInvite} className="flex items-center gap-1.5 p-2 sm:px-2.5 rounded-lg text-[#e8ecff] hover:bg-white/5 transition-colors text-sm" aria-label="Davet linkini kopyala">
             {inviteCopied ? <Check size={16} className="text-green-400" aria-hidden="true" /> : <Link2 size={16} aria-hidden="true" />}
@@ -526,9 +613,13 @@ export default function VoiceChat() {
                 <div className="flex items-center gap-2.5 p-2.5 rounded-xl border border-[#2ec8fa44] bg-[#2ec8fa0f]">
                   <SpeakerAvatar name={displayName(localParticipant.identity)} isSpeaking={localParticipant.isSpeaking} isMuted={isMuted} isDeafened={isDeafened} tone="self" />
                   <div className="flex flex-col min-w-0 flex-1">
-                    <span className="font-semibold text-sm text-[#e8ecff] truncate">{displayName(localParticipant.identity)}</span>
+                    <span className="font-semibold text-sm text-[#e8ecff] truncate flex items-center gap-1">
+                      {isOwner && <Crown size={12} className="text-[#eac073] flex-shrink-0" aria-label="Oda sahibi" />}
+                      <span className="truncate">{displayName(localParticipant.identity)}</span>
+                    </span>
                     {isPTTActive && <span className="text-[11px] text-green-400">Bas-konuş aktif</span>}
                   </div>
+                  <QualityBars quality={localParticipant.connectionQuality} />
                   <span className="gc-badge flex-shrink-0">Sen</span>
                 </div>
 
@@ -539,7 +630,12 @@ export default function VoiceChat() {
                     identity={p.identity}
                     isSpeaking={p.isSpeaking}
                     isMuted={!p.isMicrophoneEnabled}
+                    quality={p.connectionQuality}
+                    isOwner={isRoomOwner(p)}
+                    canModerate={isOwner}
                     onVolumeChange={setParticipantVolume}
+                    onKick={kickParticipant}
+                    onMute={muteParticipant}
                   />
                 ))}
 
@@ -554,7 +650,29 @@ export default function VoiceChat() {
               </div>
 
               {/* Kontroller - inline dropdownlar VoiceControls içinde */}
-              <div className="mt-3 flex-shrink-0">
+              <div className="mt-3 flex-shrink-0 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleCamera}
+                  aria-pressed={cameraOn}
+                  className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs border transition-colors ${cameraOn ? 'border-[#2ec8fa66] text-[#2ec8fa] bg-[#2ec8fa14]' : 'border-[#262c47] text-[#e8ecff] hover:bg-white/5'}`}
+                >
+                  {cameraOn ? <VideoOff size={13} aria-hidden="true" /> : <Video size={13} aria-hidden="true" />}
+                  {cameraOn ? 'Kamerayı kapat' : 'Kamera'}
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleScreenShare}
+                  disabled={!canShareScreen}
+                  aria-pressed={screenOn}
+                  title={canShareScreen ? undefined : 'Bu cihaz ekran paylaşımını desteklemiyor'}
+                  className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs border transition-colors disabled:opacity-40 ${screenOn ? 'border-[#2ec8fa66] text-[#2ec8fa] bg-[#2ec8fa14]' : 'border-[#262c47] text-[#e8ecff] hover:bg-white/5'}`}
+                >
+                  {screenOn ? <MonitorX size={13} aria-hidden="true" /> : <MonitorUp size={13} aria-hidden="true" />}
+                  {screenOn ? 'Paylaşımı durdur' : 'Ekran paylaş'}
+                </button>
+              </div>
+              <div className="mt-1.5 flex-shrink-0">
                 <VoiceControls
                   isMuted={isMuted}
                   isDeafened={isDeafened}
@@ -573,6 +691,7 @@ export default function VoiceChat() {
                   setPTTKey={setPTTKey}
                   noiseMode={noiseMode}
                   setNoiseMode={setNoiseMode}
+                  getMonitorTrack={getMonitorTrack}
                 />
               </div>
             </section>
@@ -584,17 +703,22 @@ export default function VoiceChat() {
                 roomId={serverName || 'default-room'}
                 userId={localParticipant.identity}
                 isDeafened={isDeafened}
+                isOwner={isOwner}
               />
             </div>
           </div>
 
           {/* Orta Sütun - Chat */}
-          <div className={`h-full min-h-0 ${mobileTab === 'chat' ? 'block' : 'hidden lg:block'}`}>
-            <ChatBox
-              currentUser={currentUser}
-              users={users}
-              roomId={serverName || 'default-room'}
-            />
+          <div className={`h-full min-h-0 flex-col ${mobileTab === 'chat' ? 'flex' : 'hidden lg:flex'}`}>
+            <VideoStage tiles={videoTiles} />
+            <div className="flex-1 min-h-0">
+              <ChatBox
+                currentUser={currentUser}
+                users={users}
+                roomId={serverName || 'default-room'}
+                isOwner={isOwner}
+              />
+            </div>
           </div>
 
           {/* Sağ Sütun - Müzik */}
@@ -614,6 +738,9 @@ export default function VoiceChat() {
 
       <LoadingOverlay isVisible={isConnecting || !localParticipant} message="Sunucuya bağlanılıyor" subMessage="Birkaç saniye sürebilir" />
       <ErrorModal isVisible={showError} message={connectionError || ""} onRetry={handleRetry} onClose={handleCloseError} />
+      {showRoomSettings && (
+        <RoomSettings hasPassword={hasPassword} onSave={setRoomPassword} onClose={() => setShowRoomSettings(false)} />
+      )}
     </div>
   );
 }
