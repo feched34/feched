@@ -91,9 +91,19 @@ export class DbStorage implements IStorage {
   }
 
   private async init(url: string) {
-    const { neon } = await import('@neondatabase/serverless');
-    const { drizzle } = await import('drizzle-orm/neon-http');
-    this.db = drizzle(neon(url));
+    // Neon adresine HTTP sürücüsüyle, diğer Postgres'lere (ör. Render) normal bağlantıyla gidilir.
+    if (/\.neon\.tech/i.test(url)) {
+      const { neon } = await import('@neondatabase/serverless');
+      const { drizzle } = await import('drizzle-orm/neon-http');
+      this.db = drizzle(neon(url));
+    } else {
+      const { default: pg } = await import('pg');
+      const { drizzle } = await import('drizzle-orm/node-postgres');
+      const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
+      // Render'ın iç adresleri (dpg-xxx) SSL istemez; dış adresler ister.
+      const internal = /@dpg-[^.@/]+(:\d+)?\//.test(url);
+      this.db = drizzle(new pg.Pool({ connectionString: url, max: 5, ssl: local || internal ? false : { rejectUnauthorized: false } }));
+    }
     await this.db.execute(sql`CREATE TABLE IF NOT EXISTS rooms (
       room_id text PRIMARY KEY, password_hash text, owner_key_hash text NOT NULL, created_at timestamp NOT NULL DEFAULT now())`);
     await this.db.execute(sql`CREATE TABLE IF NOT EXISTS chat_messages (
@@ -106,6 +116,8 @@ export class DbStorage implements IStorage {
       id text PRIMARY KEY, room_id text NOT NULL, name text NOT NULL, url text NOT NULL, uploaded_by text NOT NULL,
       size integer NOT NULL, mimetype text NOT NULL, uploaded_at timestamp NOT NULL DEFAULT now())`);
   }
+
+  whenReady(): Promise<void> { return this.ready; }
 
   private async q() { await this.ready; return this.db; }
 
@@ -160,4 +172,19 @@ export class DbStorage implements IStorage {
   }
 }
 
-export const storage: IStorage = process.env.DATABASE_URL ? new DbStorage(process.env.DATABASE_URL) : new MemStorage();
+// Veritabanına bağlanılamazsa site çökmesin: bellekte tutmaya geçilir ve günlüğe yazılır.
+function resilient(db: DbStorage): IStorage {
+  let active: IStorage = db;
+  db.whenReady().catch(error => {
+    console.error('Veritabanına bağlanılamadı, veriler bellekte tutulacak:', error);
+    active = new MemStorage();
+  });
+  return new Proxy({} as IStorage, {
+    get: (_target, key: keyof IStorage) => async (...args: any[]) => {
+      await db.whenReady().catch(() => {});
+      return (active[key] as (...a: any[]) => any)(...args);
+    },
+  });
+}
+
+export const storage: IStorage = process.env.DATABASE_URL ? resilient(new DbStorage(process.env.DATABASE_URL)) : new MemStorage();

@@ -89,6 +89,7 @@
     "onnxruntime-web": "^1.31.1",
     "passport": "^0.7.0",
     "passport-local": "^1.0.0",
+    "pg": "^8.23.1",
     "postcss": "^8.4.47",
     "react": "^18.3.1",
     "react-color": "^2.19.3",
@@ -120,6 +121,7 @@
     "@types/node": "20.16.11",
     "@types/passport": "^1.0.16",
     "@types/passport-local": "^1.0.38",
+    "@types/pg": "^8.23.1",
     "@types/react": "^18.3.11",
     "@types/react-color": "^3.0.13",
     "@types/react-dom": "^18.3.1",
@@ -135,7 +137,13 @@
   },
   "build": {
     "appId": "com.goccord.app",
-    "publish": [{ "provider": "github", "owner": "feched34", "repo": "feched" }],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "feched34",
+        "repo": "feched"
+      }
+    ],
     "productName": "Goccord",
     "directories": {
       "output": "release"
