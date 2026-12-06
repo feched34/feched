@@ -59,8 +59,6 @@ export default defineConfig(({ mode }) => ({
       'react',
       'react-dom',
       'livekit-client',
-      '@tsparticles/react',
-      'tsparticles',
     ],
   },
   // DPDFNet işçisi ONNX çalışma zamanını dinamik import ile yükler; modül formatı gerekli.
