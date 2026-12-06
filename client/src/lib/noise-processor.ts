@@ -7,7 +7,7 @@ export const NOISE_MODES: Array<{ value: NoiseMode; label: string; hint: string 
   { value: 'off', label: 'Kapalı', hint: 'Ham mikrofon sesi' },
   { value: 'browser', label: 'Standart', hint: 'Tarayıcının kendi filtresi' },
   { value: 'rnnoise', label: 'Yapay zeka', hint: 'RNNoise · hafif' },
-  { value: 'deepfilter', label: 'Güçlü', hint: 'DeepFilterNet3 · öksürük ve ani sesler' },
+  { value: 'deepfilter', label: 'Güçlü', hint: 'DPDFNet · öksürük ve ani sesler' },
 ];
 
 const STORAGE_KEY = 'goccord.noiseMode';
@@ -54,6 +54,11 @@ async function createRnnoiseNode(ctx: AudioContext): Promise<AudioNode & { destr
   return new lib.RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary: binary });
 }
 
+async function createDpdfnet(ctx: AudioContext, onOverBudget: () => void): Promise<AudioNode & { destroy(): void }> {
+  const { createDpdfnetNode } = await import('./dpdfnet');
+  return createDpdfnetNode(ctx, onOverBudget);
+}
+
 async function createDeepFilterNode(ctx: AudioContext): Promise<AudioNode & { destroy(): void }> {
   const { DeepFilterNet3Core } = await import('deepfilternet3-noise-filter');
   const core = new DeepFilterNet3Core({ sampleRate: 48000, noiseReductionLevel: 80 });
@@ -95,7 +100,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     this.ctx = ctx;
     try {
       if (this.mode === 'rnnoise') this.filter = await createRnnoiseNode(ctx);
-      if (this.mode === 'deepfilter') this.filter = await createDeepFilterNode(ctx);
+      if (this.mode === 'deepfilter') this.filter = await this.createStrongFilter(ctx);
 
       const highpass = new BiquadFilterNode(ctx, { type: 'highpass', frequency: 80, Q: 0.7 });
       const compressor = new DynamicsCompressorNode(ctx, {
@@ -120,11 +125,51 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
   }
 
+  /** Hangi güçlü modelin çalıştığı: 'dpdfnet', 'deepfilternet3' ya da null. */
+  activeModel: 'dpdfnet' | 'deepfilternet3' | null = null;
+
+  // Micup gibi: önce DPDFNet, olmazsa DeepFilterNet3.
+  private async createStrongFilter(ctx: AudioContext): Promise<AudioNode & { destroy(): void }> {
+    try {
+      const node = await createDpdfnet(ctx, () => void this.fallBackToDeepFilter(ctx));
+      this.activeModel = 'dpdfnet';
+      return node;
+    } catch (err) {
+      console.warn('DPDFNet başlatılamadı, DeepFilterNet3 kullanılıyor:', err);
+      const node = await createDeepFilterNode(ctx);
+      this.activeModel = 'deepfilternet3';
+      return node;
+    }
+  }
+
+  // Bilgisayar DPDFNet'e yetişemiyorsa görüşme sürerken daha hafif modele geçilir.
+  private async fallBackToDeepFilter(ctx: AudioContext): Promise<void> {
+    if (this.ctx !== ctx || this.activeModel !== 'dpdfnet' || !this.source || !this.filter) return;
+    console.warn("DPDFNet bu bilgisayarda yetişemiyor, DeepFilterNet3'e geçiliyor");
+    try {
+      const next = await createDeepFilterNode(ctx);
+      if (this.ctx !== ctx || !this.source || !this.filter) { next.destroy(); return; }
+      const old = this.filter;
+      const after = this.nodes[this.nodes.indexOf(old) + 1];
+      this.source.disconnect();
+      old.disconnect();
+      this.source.connect(next);
+      next.connect(after);
+      this.nodes[this.nodes.indexOf(old)] = next;
+      this.filter = next;
+      this.activeModel = 'deepfilternet3';
+      old.destroy();
+    } catch (err) {
+      console.warn("DeepFilterNet3'e geçilemedi, DPDFNet ile devam ediliyor:", err);
+    }
+  }
+
   private async teardown(): Promise<void> {
     this.nodes.forEach(n => { try { n.disconnect(); } catch {} });
     this.nodes = [];
     try { this.filter?.destroy(); } catch {}
     this.filter = null;
+    this.activeModel = null;
     this.source = null;
     this.processedTrack?.stop();
     this.processedTrack = undefined;

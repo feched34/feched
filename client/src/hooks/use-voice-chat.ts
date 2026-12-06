@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { VoiceChatService } from '@/lib/livekit';
 import { savedNoiseMode, saveNoiseMode, type NoiseMode } from '@/lib/noise-processor';
+import { desktopAPI } from '@/lib/desktop';
 import { apiRequest } from '@/lib/queryClient';
 import { setSessionToken } from '@/lib/server-url';
 import { toast } from '@/hooks/use-toast';
@@ -324,6 +325,19 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
     document.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('keyup', handleKeyUp, true);
 
+    // Masaüstü uygulamasında pencere arkadayken (oyundayken) de tuş dinlenir.
+    const desktop = desktopAPI();
+    const setMic = async (pressed: boolean) => {
+      if (pressed === isPTTKeyDownRef.current || (pressed && state.isDeafened)) return;
+      isPTTKeyDownRef.current = pressed;
+      if (voiceChatRef.current) {
+        await voiceChatRef.current.setMicrophoneEnabled(pressed);
+        setState(prev => ({ ...prev, isMuted: !pressed, isPTTActive: pressed }));
+      }
+    };
+    const unsubscribeGlobal = desktop?.onGlobalPTT?.((pressed) => { void setMic(pressed); });
+    void desktop?.setGlobalPTT?.(state.pttKey);
+
     // Pencere odağı kaybı — alt+tab, başka uygulama vb.
     window.addEventListener('blur', releasePTT);
     // Sekme gizlenince (minimize, sekme değiştirme)
@@ -337,9 +351,11 @@ export function useVoiceChat({ nickname, roomName = 'default-room' }: UseVoiceCh
       document.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('blur', releasePTT);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubscribeGlobal?.();
+      void desktop?.setGlobalPTT?.(null);
       void releasePTT();
     };
-  }, [state.pttEnabled, state.isConnected, state.isDeafened]);
+  }, [state.pttEnabled, state.isConnected, state.isDeafened, state.pttKey]);
 
   // Ses cihazı değiştirme
   const switchAudioDevice = useCallback(async (deviceId: string) => {

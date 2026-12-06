@@ -1,23 +1,22 @@
 import { useState } from 'react';
 import { Download, X, AudioLines, Gamepad2, Zap, MonitorSmartphone } from 'lucide-react';
+import { isDesktopApp } from '@/lib/desktop';
 
 // GitHub Releases'ta en son sürümün kurulum dosyası; sürüm adı değişse de link sabit kalır.
 export const DESKTOP_DOWNLOAD_URL = 'https://github.com/feched34/feched/releases/latest/download/Goccord-Setup.exe';
-
-const isDesktopApp = () => typeof window !== 'undefined' && 'electronAPI' in window;
 
 const ADVANTAGES = [
   {
     icon: AudioLines,
     title: 'Stüdyo temizliğinde ses',
-    text: 'İleri seviye yapay zeka gürültü engelleme; öksürük, klavye, fan ve arka plan sesleri karşı tarafa gitmeden temizlenir.',
-    soon: true,
+    text: 'DPDFNet yapay zeka gürültü engelleme; öksürük, klavye, fan ve arka plan sesleri karşı tarafa gitmeden temizlenir. Sekme arkadayken de kesintisiz çalışır.',
+    soon: false,
   },
   {
     icon: Gamepad2,
     title: 'Oyundayken bas-konuş',
     text: 'Pencere arkada kalsa bile bas-konuş tuşun çalışır. Oyundan çıkmadan konuş.',
-    soon: true,
+    soon: false,
   },
   {
     icon: Zap,

@@ -1,6 +1,7 @@
-import { app, BrowserWindow, shell, session } from 'electron';
+import { app, BrowserWindow, shell, session, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { setGlobalPTT, stopGlobalPTT } from './global-ptt';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,6 +62,19 @@ app.whenReady().then(() => {
     callback(origin === APP_ORIGIN && ['media', 'clipboard-sanitized-write', 'notifications', 'fullscreen'].includes(permission));
   });
 
+  // Bas-konuş tuşu sayfadan gelir; pencere odaktayken sayfanın kendi dinleyicisi
+  // çalıştığı için global olaylar yalnızca pencere arka plandayken iletilir.
+  ipcMain.handle('ptt:set', (event, code: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+    if (new URL(event.sender.getURL()).origin !== APP_ORIGIN) return false;
+    const key = typeof code === 'string' && /^[A-Za-z0-9]{1,24}$/.test(code) ? code : null;
+    return setGlobalPTT(key, (pressed) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (pressed && mainWindow.isFocused()) return;
+      mainWindow.webContents.send('ptt:state', pressed);
+    });
+  });
+
   createWindow();
 
   app.on('activate', () => {
@@ -70,4 +84,8 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('will-quit', () => {
+  stopGlobalPTT();
 });

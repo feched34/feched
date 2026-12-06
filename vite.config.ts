@@ -63,6 +63,10 @@ export default defineConfig(({ mode }) => ({
       'tsparticles',
     ],
   },
+  // DPDFNet işçisi ONNX çalışma zamanını dinamik import ile yükler; modül formatı gerekli.
+  worker: {
+    format: 'es',
+  },
   css: {
     devSourcemap: mode !== "production",
   },
