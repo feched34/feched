@@ -1,7 +1,7 @@
 {
   "name": "voicecommunity",
   "version": "1.1.0",
-  "description": "Modern sesli sohbet ve senkronize mÃ¼zik Ã§alar uygulamasÄ±",
+  "description": "Modern sesli sohbet ve senkronize mÃƒÂ¼zik ÃƒÂ§alar uygulamasÃ„Â±",
   "type": "module",
   "license": "MIT",
   "main": "dist-electron/main.js",
@@ -177,9 +177,9 @@
     },
     "appx": {
       "applicationId": "Goccord",
-      "identityName": "PartnerCenter.IdentityName",
-      "publisher": "CN=PARTNER-CENTER-PUBLISHER-ID",
-      "publisherDisplayName": "Goccord",
+      "identityName": "Muhtar.Goccord",
+      "publisher": "CN=E40D8E45-7B47-4629-8E3C-F1E0B2F96D55",
+      "publisherDisplayName": "Muhtar",
       "displayName": "Goccord",
       "backgroundColor": "#0d0f1e",
       "languages": ["tr-TR", "en-US"],
