@@ -12,7 +12,7 @@ const SECTIONS: Array<{ title: string; body: string[] }> = [
     title: 'Mikrofon ve kamera',
     body: [
       'Mikrofon, kamera ve ekran paylaşımı yalnızca sen açtığında kullanılır. Ses ve görüntü, odadaki kişilere LiveKit Cloud üzerinden canlı iletilir; kaydedilmez ve saklanmaz.',
-      'Gürültü engelleme (DPDFNet, DeepFilterNet3, RNNoise) tamamen senin cihazında çalışır; sesin bu işlem için hiçbir sunucuya gönderilmez.',
+      'Gürültü engelleme (DPDFNet, RNNoise) tamamen senin cihazında çalışır; sesin bu işlem için hiçbir sunucuya gönderilmez.',
     ],
   },
   {

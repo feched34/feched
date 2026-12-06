@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 const result = await build({
   entryPoints: ['client/src/lib/livekit.ts'], bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'fake-devices', setup(build) {
-    build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|deepfilternet3-noise-filter|\.\/dpdfnet|\.\/gate\.worklet\.js\?url)$/ }, args => ({ path: args.path, namespace: 'fake' }));
+    build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|\.\/dpdfnet|\.\/gate\.worklet\.js\?url)$/ }, args => ({ path: args.path, namespace: 'fake' }));
     build.onLoad({ filter: /.*/, namespace: 'fake' }, args => ({ contents: args.path === 'livekit-client' ? `
       export class RemoteParticipant {}
       export const Track = { Kind: { Audio: 'audio', Video: 'video' }, Source: { ScreenShare: 'screen_share' } };
@@ -52,7 +52,7 @@ test('noise mode picks capture options and processor, also mid-call', async () =
   await service.connect({ token: 'fake', wsUrl: 'ws://test' });
   await service.publishAudio('mic-1');
   const track = service.audioTrack;
-  // Varsayılan: yapay zeka filtresi, tarayıcının filtresi üst üste binmesin diye kapalı.
+  // VarsayÄ±lan: yapay zeka filtresi, tarayÄ±cÄ±nÄ±n filtresi Ã¼st Ã¼ste binmesin diye kapalÄ±.
   assert.equal(service.getNoiseMode(), 'deepfilter');
   assert.equal(track.options.noiseSuppression, false);
   assert.equal(track.options.echoCancellation, true);
@@ -60,7 +60,7 @@ test('noise mode picks capture options and processor, also mid-call', async () =
   assert.equal(track.processor?.name, 'goccord-mic');
 
   assert.equal(await service.setNoiseMode('off'), 'off');
-  // Kapalıda da işlemci kalır: yalnızca seviye göstergesi ve ses eşiği için.
+  // KapalÄ±da da iÅŸlemci kalÄ±r: yalnÄ±zca seviye gÃ¶stergesi ve ses eÅŸiÄŸi iÃ§in.
   assert.equal(track.processor?.name, 'goccord-mic');
   assert.equal(track.options.echoCancellation, false);
   assert.equal(track.deviceId, 'mic-1');

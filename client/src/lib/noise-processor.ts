@@ -118,17 +118,9 @@ async function createDpdfnet(ctx: AudioContext, onOverBudget: () => void): Promi
   return createDpdfnetNode(ctx, onOverBudget);
 }
 
-async function createDeepFilterNode(ctx: AudioContext): Promise<AudioNode & { destroy(): void }> {
-  const { DeepFilterNet3Core } = await import('deepfilternet3-noise-filter');
-  const core = new DeepFilterNet3Core({ sampleRate: 48000, noiseReductionLevel: 80 });
-  await core.initialize();
-  const node = await core.createAudioWorkletNode(ctx);
-  return Object.assign(node, { destroy: () => core.destroy() });
-}
-
 /**
  * Mikrofonu sırasıyla şu zincirden geçirir:
- * filtre (RNNoise / DeepFilterNet3) → 80 Hz altını kesme → sıkıştırıcı → tepe sınırlayıcı.
+ * filtre (RNNoise / DPDFNet) → 80 Hz altını kesme → sıkıştırıcı → tepe sınırlayıcı.
  * Sıkıştırıcı ve sınırlayıcı öksürük gibi ani patlamaları karşı tarafa ulaşmadan bastırır.
  */
 export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
@@ -199,29 +191,29 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
   }
 
-  /** Hangi güçlü modelin çalıştığı: 'dpdfnet', 'deepfilternet3' ya da null. */
-  activeModel: 'dpdfnet' | 'deepfilternet3' | null = null;
+  /** Güçlü modda hangi modelin çalıştığı: 'dpdfnet', yedek olarak 'rnnoise' ya da null. */
+  activeModel: 'dpdfnet' | 'rnnoise' | null = null;
 
-  // Micup gibi: önce DPDFNet, olmazsa DeepFilterNet3.
+  // Önce DPDFNet; yüklenemezse kendi sunucumuzdaki hafif RNNoise.
   private async createStrongFilter(ctx: AudioContext): Promise<AudioNode & { destroy(): void }> {
     try {
-      const node = await createDpdfnet(ctx, () => void this.fallBackToDeepFilter(ctx));
+      const node = await createDpdfnet(ctx, () => void this.fallBackToLighterModel(ctx));
       this.activeModel = 'dpdfnet';
       return node;
     } catch (err) {
-      console.warn('DPDFNet başlatılamadı, DeepFilterNet3 kullanılıyor:', err);
-      const node = await createDeepFilterNode(ctx);
-      this.activeModel = 'deepfilternet3';
+      console.warn('DPDFNet başlatılamadı, RNNoise kullanılıyor:', err);
+      const node = await createRnnoiseNode(ctx);
+      this.activeModel = 'rnnoise';
       return node;
     }
   }
 
   // Bilgisayar DPDFNet'e yetişemiyorsa görüşme sürerken daha hafif modele geçilir.
-  private async fallBackToDeepFilter(ctx: AudioContext): Promise<void> {
+  private async fallBackToLighterModel(ctx: AudioContext): Promise<void> {
     if (this.ctx !== ctx || this.activeModel !== 'dpdfnet' || !this.source || !this.filter) return;
-    console.warn("DPDFNet bu bilgisayarda yetişemiyor, DeepFilterNet3'e geçiliyor");
+    console.warn("DPDFNet bu bilgisayarda yetişemiyor, RNNoise'a geçiliyor");
     try {
-      const next = await createDeepFilterNode(ctx);
+      const next = await createRnnoiseNode(ctx);
       if (this.ctx !== ctx || !this.source || !this.filter) { next.destroy(); return; }
       const old = this.filter;
       const after = this.nodes[this.nodes.indexOf(old) + 1];
@@ -231,10 +223,10 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
       next.connect(after);
       this.nodes[this.nodes.indexOf(old)] = next;
       this.filter = next;
-      this.activeModel = 'deepfilternet3';
+      this.activeModel = 'rnnoise';
       old.destroy();
     } catch (err) {
-      console.warn("DeepFilterNet3'e geçilemedi, DPDFNet ile devam ediliyor:", err);
+      console.warn("RNNoise'a geçilemedi, DPDFNet ile devam ediliyor:", err);
     }
   }
 

@@ -1,6 +1,7 @@
 import workletUrl from './dpdfnet.worklet.js?url';
 
-const READY_TIMEOUT_MS = 20_000;
+// Model 10 MB; yavaş bağlantıda ilk indirme 20 saniyeyi geçebiliyor.
+const READY_TIMEOUT_MS = 60_000;
 
 export type DpdfnetNode = AudioWorkletNode & { destroy(): void };
 
