@@ -14,6 +14,8 @@ const APP_ORIGIN = new URL(APP_URL).origin;
 const ICON_PATH = path.join(__dirname, '..', 'client', 'public', 'logo.png');
 // Windows ile açılışta pencere gösterilmeden tepsiye yerleşir.
 const START_HIDDEN = process.argv.includes('--hidden');
+// Microsoft Store sürümü: güncellemeleri ve imzayı mağaza yönetir.
+const IS_STORE = process.windowsStore === true;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -28,8 +30,8 @@ if (!gotLock) {
   app.on('second-instance', () => showWindow());
 }
 
-// Windows bildirimlerinin uygulama adıyla görünmesi için.
-app.setAppUserModelId('com.goccord.app');
+// Windows bildirimlerinin uygulama adıyla görünmesi için. Mağaza sürümünde bu kimliği paket verir.
+if (!IS_STORE) app.setAppUserModelId('com.goccord.app');
 
 function showWindow(): void {
   if (!mainWindow) {
@@ -107,14 +109,15 @@ function buildTrayMenu(): Menu {
   return Menu.buildFromTemplate([
     { label: 'Goccord\'u aç', click: () => showWindow() },
     { type: 'separator' },
-    {
+    // Mağaza paketlerinde açılışta başlatma Windows Ayarlar > Uygulamalar > Başlangıç'tan yönetilir.
+    ...(IS_STORE ? [] : [{
       label: 'Bilgisayar açılınca başlat',
       type: 'checkbox',
       checked: autoStartEnabled(),
       enabled: app.isPackaged,
-      click: (item) => { setAutoStart(item.checked); tray?.setContextMenu(buildTrayMenu()); },
-    },
-    { label: 'Güncellemeleri denetle', enabled: app.isPackaged, click: () => void checkForUpdates(true) },
+      click: (item: Electron.MenuItem) => { setAutoStart(item.checked); tray?.setContextMenu(buildTrayMenu()); },
+    } as Electron.MenuItemConstructorOptions,
+    { label: 'Güncellemeleri denetle', enabled: app.isPackaged, click: () => void checkForUpdates(true) }]),
     { label: `Sürüm ${app.getVersion()}`, enabled: false },
     { type: 'separator' },
     { label: 'Çıkış', click: () => { quitting = true; app.quit(); } },
@@ -195,7 +198,7 @@ app.whenReady().then(() => {
   setupScreenShare();
   createWindow();
   createTray();
-  if (app.isPackaged) setupAutoUpdate(() => mainWindow);
+  if (app.isPackaged && !IS_STORE) setupAutoUpdate(() => mainWindow);
 
   app.on('activate', () => showWindow());
 });

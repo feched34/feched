@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 const result = await build({
   entryPoints: ['client/src/lib/livekit.ts'], bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'fake-devices', setup(build) {
-    build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|deepfilternet3-noise-filter|\.\/dpdfnet)$/ }, args => ({ path: args.path, namespace: 'fake' }));
+    build.onResolve({ filter: /^(livekit-client|@sapphi-red\/web-noise-suppressor.*|deepfilternet3-noise-filter|\.\/dpdfnet|\.\/gate\.worklet\.js\?url)$/ }, args => ({ path: args.path, namespace: 'fake' }));
     build.onLoad({ filter: /.*/, namespace: 'fake' }, args => ({ contents: args.path === 'livekit-client' ? `
       export class RemoteParticipant {}
       export const Track = { Kind: { Audio: 'audio', Video: 'video' }, Source: { ScreenShare: 'screen_share' } };

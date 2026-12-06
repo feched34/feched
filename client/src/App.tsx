@@ -9,6 +9,7 @@ import { LoadingOverlay } from "@/components/ui/loading-overlay";
 // Lazy loading ile komponentleri yükle
 const VoiceChat = lazy(() => import("@/pages/voice-chat"));
 const NotFound = lazy(() => import("@/pages/not-found"));
+const Privacy = lazy(() => import("@/pages/privacy"));
 
 // Error Boundary — lazy component'lar crash olursa beyaz ekran yerine hata mesajı göster
 interface ErrorBoundaryState { hasError: boolean; error?: Error; }
@@ -55,6 +56,11 @@ const Router = memo(() => {
       <Route path="/">
         <Suspense fallback={<PageLoader />}>
           <VoiceChat />
+        </Suspense>
+      </Route>
+      <Route path="/gizlilik">
+        <Suspense fallback={<PageLoader />}>
+          <Privacy />
         </Suspense>
       </Route>
       <Route>

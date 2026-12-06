@@ -17,6 +17,7 @@
     "db:push": "drizzle-kit push",
     "electron:dev": "npm run build:electron && electron .",
     "electron:build": "npm run build:electron && electron-builder",
+    "electron:store": "npm run build:electron && electron-builder --win appx --publish never",
     "electron:preview": "npm run electron:dev"
   },
   "engines": {
@@ -146,7 +147,8 @@
     ],
     "productName": "Goccord",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "electron/resources"
     },
     "files": [
       "dist-electron/**",
@@ -172,6 +174,17 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
+    },
+    "appx": {
+      "applicationId": "Goccord",
+      "identityName": "PartnerCenter.IdentityName",
+      "publisher": "CN=PARTNER-CENTER-PUBLISHER-ID",
+      "publisherDisplayName": "Goccord",
+      "displayName": "Goccord",
+      "backgroundColor": "#0d0f1e",
+      "languages": ["tr-TR", "en-US"],
+      "capabilities": ["internetClient", "microphone", "webcam"],
+      "artifactName": "Goccord-Store.${ext}"
     },
     "portable": {
       "artifactName": "Goccord-Portable.${ext}"

@@ -11,14 +11,23 @@ export const NOISE_MODES: Array<{ value: NoiseMode; label: string; hint: string 
 ];
 
 const STORAGE_KEY = 'goccord.noiseMode';
-const DEFAULT_MODE: NoiseMode = 'deepfilter';
+// Telefonlarda ağır model ısınma ve pil tüketimi yapar; varsayılan hafif modeldir.
+function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  return nav.userAgentData?.mobile === true || /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || '');
+}
+
+export function defaultNoiseMode(): NoiseMode {
+  return isMobileDevice() ? 'rnnoise' : 'deepfilter';
+}
 
 export function savedNoiseMode(): NoiseMode {
   try {
     const value = localStorage.getItem(STORAGE_KEY);
     if (NOISE_MODES.some(m => m.value === value)) return value as NoiseMode;
   } catch {}
-  return DEFAULT_MODE;
+  return defaultNoiseMode();
 }
 
 export function saveNoiseMode(mode: NoiseMode): void {
@@ -51,9 +60,12 @@ export function savedGateThreshold(): number {
 }
 
 let gateThreshold = savedGateThreshold();
+// Çalışan kapı düğümleri; eşik değişince hepsine hemen iletilir.
+const activeGates = new Set<AudioWorkletNode>();
 export function setGateThreshold(db: number): void {
   gateThreshold = Math.max(GATE_OFF, Math.min(0, Math.round(db)));
   try { localStorage.setItem(THRESHOLD_KEY, String(gateThreshold)); } catch {}
+  activeGates.forEach(gate => gate.port.postMessage({ type: 'threshold', value: gateThreshold }));
 }
 
 // Son ölçülen mikrofon seviyesi (dBFS, filtreden sonra). Seviye göstergesi bunu okur.
@@ -61,6 +73,27 @@ let micLevelDb = GATE_OFF;
 let gateOpen = true;
 export function micLevel(): { db: number; open: boolean } {
   return { db: micLevelDb, open: gateOpen };
+}
+
+async function createGateNode(ctx: AudioContext): Promise<AudioWorkletNode | null> {
+  try {
+    const { default: url } = await import('./gate.worklet.js?url');
+    await ctx.audioWorklet.addModule(url);
+    const gate = new AudioWorkletNode(ctx, 'goccord-gate', {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit',
+    });
+    gate.port.onmessage = (e: MessageEvent<{ db: number; open: boolean }>) => {
+      micLevelDb = e.data.db;
+      gateOpen = e.data.open;
+    };
+    gate.port.postMessage({ type: 'threshold', value: gateThreshold });
+    activeGates.add(gate);
+    return gate;
+  } catch (err) {
+    // Kapı kurulamazsa ses yine gider; yalnızca gösterge ve eşik çalışmaz.
+    console.warn('Ses eşiği başlatılamadı:', err);
+    return null;
+  }
 }
 
 let rnnoiseBinary: Promise<ArrayBuffer> | null = null;
@@ -105,7 +138,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private source: MediaStreamAudioSourceNode | null = null;
   private filter: (AudioNode & { destroy(): void }) | null = null;
   private nodes: AudioNode[] = [];
-  private meterTimer: ReturnType<typeof setInterval> | null = null;
+  private gate: AudioWorkletNode | null = null;
 
   constructor(private readonly mode: NoiseMode) {}
 
@@ -123,9 +156,22 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   };
 
   private async build(track: MediaStreamTrack): Promise<void> {
-    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    const needsModel = this.mode === 'rnnoise' || this.mode === 'deepfilter';
+    let ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     this.ctx = ctx;
     try {
+      // Firefox, mikrofonla farklı hızdaki bağlamı birbirine bağlayamaz. Model 48 kHz
+      // istediği için o modlarda hata yukarı iletilir (tarayıcı filtresine geçilir);
+      // model gerekmiyorsa cihazın kendi hızında devam edilir.
+      try {
+        this.source = ctx.createMediaStreamSource(new MediaStream([track]));
+      } catch (err) {
+        if (needsModel) throw err;
+        await ctx.close().catch(() => {});
+        ctx = new AudioContext({ latencyHint: 'interactive' });
+        this.ctx = ctx;
+        this.source = ctx.createMediaStreamSource(new MediaStream([track]));
+      }
       if (this.mode === 'rnnoise') this.filter = await createRnnoiseNode(ctx);
       if (this.mode === 'deepfilter') this.filter = await this.createStrongFilter(ctx);
 
@@ -138,17 +184,12 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
         threshold: -3, knee: 0, ratio: 20, attack: 0.001, release: 0.1,
       });
       const destination = ctx.createMediaStreamDestination();
-      const gate = new GainNode(ctx, { gain: 1 });
-      const analyser = new AnalyserNode(ctx, { fftSize: 1024 });
+      this.gate = await createGateNode(ctx);
 
-      this.source = ctx.createMediaStreamSource(new MediaStream([track]));
       const shaping = this.mode === 'off' ? [] : [highpass, compressor, makeup, limiter];
-      const chain: AudioNode[] = [this.source, ...(this.filter ? [this.filter] : []), ...shaping, gate, destination];
+      const chain: AudioNode[] = [this.source, ...(this.filter ? [this.filter] : []), ...shaping, ...(this.gate ? [this.gate] : []), destination];
       for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
-      // Seviye kapıdan önce ölçülür; kapı kapalıyken de gösterge oynar.
-      chain[chain.length - 3].connect(analyser);
-      this.nodes = [...chain, analyser];
-      this.startMeter(ctx, analyser, gate);
+      this.nodes = chain;
 
       await ctx.resume().catch(() => {});
       this.processedTrack = destination.stream.getAudioTracks()[0];
@@ -197,29 +238,12 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
   }
 
-  private startMeter(ctx: AudioContext, analyser: AnalyserNode, gate: GainNode): void {
-    const samples = new Float32Array(analyser.fftSize);
-    let lastLoud = 0;
-    this.meterTimer = setInterval(() => {
-      analyser.getFloatTimeDomainData(samples);
-      let sum = 0;
-      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-      const db = 10 * Math.log10(sum / samples.length + 1e-10);
-      micLevelDb = Math.max(GATE_OFF, db);
-      const now = performance.now();
-      if (gateThreshold <= GATE_OFF || db >= gateThreshold) lastLoud = now;
-      // Sözcük sonları kesilmesin diye kapı 350 ms geç kapanır.
-      const open = now - lastLoud < 350;
-      if (open !== gateOpen) {
-        gateOpen = open;
-        gate.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.005 : 0.04);
-      }
-    }, 20);
-  }
-
   private async teardown(): Promise<void> {
-    if (this.meterTimer) clearInterval(this.meterTimer);
-    this.meterTimer = null;
+    if (this.gate) {
+      this.gate.port.postMessage({ type: 'dispose' });
+      activeGates.delete(this.gate);
+      this.gate = null;
+    }
     micLevelDb = GATE_OFF;
     gateOpen = true;
     this.nodes.forEach(n => { try { n.disconnect(); } catch {} });

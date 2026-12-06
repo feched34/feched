@@ -8,8 +8,8 @@ export const DESKTOP_DOWNLOAD_URL = 'https://github.com/feched34/feched/releases
 const ADVANTAGES = [
   {
     icon: AudioLines,
-    title: 'Stüdyo temizliğinde ses',
-    text: 'DPDFNet yapay zeka gürültü engelleme; öksürük, klavye, fan ve arka plan sesleri karşı tarafa gitmeden temizlenir. Sekme arkadayken de kesintisiz çalışır.',
+    title: 'Gürültü engelleme hep tam güçte',
+    text: 'DPDFNet tarayıcıda da açık; uygulamada oyun ya da başka pencere öndeyken bile yavaşlatılmadan çalışır. Öksürük, klavye ve fan sesi karşıya gitmez.',
     soon: false,
   },
   {
@@ -64,6 +64,13 @@ function PromoContent() {
         Uygulamayı İndir
       </a>
       <p className="text-[11px] text-[#9aa7d0] text-center mt-2">Windows 10 ve 11 · Kurulum dosyası, açınca birkaç saniyede kurulur</p>
+      <details className="mt-3 text-[11px] text-[#9aa7d0] rounded-lg border border-[#262c47] bg-[#0b0e1a] px-3 py-2">
+        <summary className="cursor-pointer text-[#c3cdee]">"Windows bilgisayarınızı korudu" uyarısı çıkarsa</summary>
+        <p className="mt-1.5 leading-relaxed">
+          Uygulama yeni olduğu için Windows henüz tanımıyor. Uyarıda <span className="text-[#e8ecff]">Ek bilgi</span>'ye,
+          sonra <span className="text-[#e8ecff]">Yine de çalıştır</span>'a bas. Microsoft Store sürümü yakında; o sürümde bu uyarı çıkmayacak.
+        </p>
+      </details>
     </>
   );
 }

@@ -75,6 +75,7 @@ function AuthCard({ logoSize, children }: { logoSize: 'lg' | 'md'; children: Rea
         {children}
       </main>
       <DesktopAppCard />
+      <a href="/gizlilik" className="mt-4 text-xs text-[#9aa7d0] hover:text-[#2ec8fa]">Gizlilik Politikası</a>
     </div>
   );
 }
