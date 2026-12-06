@@ -1,7 +1,7 @@
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import type { NextFunction, Request, Response } from "express";
 
-export type Session = { identity: string; room: string; exp: number };
+export type Session = { identity: string; room: string; exp: number; owner?: boolean };
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 // Sunucu yeniden başlasa da oturumlar geçerli kalsın diye sabit bir gizli değerden türetilir.
@@ -13,8 +13,8 @@ function sign(payload: string): Buffer {
   return createHmac('sha256', sessionKey).update(payload).digest();
 }
 
-export function createSessionToken(identity: string, room: string, now = Date.now()): string {
-  const payload = Buffer.from(JSON.stringify({ identity, room, exp: now + SESSION_TTL_MS })).toString('base64url');
+export function createSessionToken(identity: string, room: string, now = Date.now(), owner = false): string {
+  const payload = Buffer.from(JSON.stringify({ identity, room, exp: now + SESSION_TTL_MS, ...(owner ? { owner: true } : {}) })).toString('base64url');
   return `${payload}.${sign(payload).toString('base64url')}`;
 }
 
@@ -93,7 +93,7 @@ export function securityHeaders() {
     "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' data: https://fonts.gstatic.com",
-    "img-src 'self' data: blob: https://*.ytimg.com https://*.ggpht.com",
+    "img-src 'self' data: blob: https://*.ytimg.com https://*.ggpht.com https://res.cloudinary.com",
     "media-src 'self' blob: https://res.cloudinary.com",
     // cdn.mezon.ai: DeepFilterNet3 modeli ve wasm dosyası buradan indirilir.
     `connect-src 'self' https://res.cloudinary.com https://cdn.mezon.ai ${livekitConnectSources()}`.trim(),
@@ -133,6 +133,44 @@ export function isAudioFile(buffer: Buffer): boolean {
 export function cleanFileName(originalName: string): string {
   const decoded = Buffer.from(originalName, 'latin1').toString('utf8');
   return decoded.replace(/[^\p{L}\p{N} ._-]/gu, '').trim().slice(0, 100) || 'ses';
+}
+
+export function isImageFile(buffer: Buffer): boolean {
+  if (buffer.length < 12) return false;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true; // JPEG
+  if (buffer.toString('latin1', 0, 8) === '\x89PNG\r\n\x1a\n') return true;
+  if (buffer.toString('latin1', 0, 6) === 'GIF87a' || buffer.toString('latin1', 0, 6) === 'GIF89a') return true;
+  return buffer.toString('latin1', 0, 4) === 'RIFF' && buffer.toString('latin1', 8, 12) === 'WEBP';
+}
+
+// Oda şifresi: tuzlu scrypt özeti. Biçim: scrypt$tuz$özet
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16);
+  return `scrypt$${salt.toString('base64url')}$${scryptSync(password, salt, 32).toString('base64url')}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const [kind, salt, hash] = stored.split('$');
+  if (kind !== 'scrypt' || !salt || !hash) return false;
+  const expected = Buffer.from(hash, 'base64url');
+  const actual = scryptSync(password, Buffer.from(salt, 'base64url'), expected.length);
+  return timingSafeEqual(actual, expected);
+}
+
+// Oda sahibi anahtarı rastgele ve uzun olduğu için düz SHA-256 özeti yeterlidir.
+export function newOwnerKey(): string {
+  return randomBytes(24).toString('base64url');
+}
+
+export function hashOwnerKey(key: string): string {
+  return createHash('sha256').update(key).digest('base64url');
+}
+
+export function ownerKeyMatches(key: unknown, storedHash: string): boolean {
+  if (typeof key !== 'string' || key.length > 100) return false;
+  const a = Buffer.from(hashOwnerKey(key));
+  const b = Buffer.from(storedHash);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function displayNameOf(identity: string): string {

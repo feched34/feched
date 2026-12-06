@@ -342,3 +342,58 @@ test('security headers and CORS are set', async () => {
   const allowed = await fetch(base + '/api/ping', { headers: { Origin: 'https://feched.onrender.com' } });
   assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://feched.onrender.com');
 });
+
+test('the first visitor owns the room and can lock it with a password', async () => {
+  const auth = (body: object) => post('/api/auth', { roomName: 'locked-room', ...body });
+  const first = await (await auth({ nickname: 'Owner', password: 'gizli123' })).json();
+  assert.equal(first.isOwner, true);
+  assert.equal(first.hasPassword, true);
+  assert.ok(typeof first.ownerKey === 'string' && first.ownerKey.length > 20);
+
+  assert.equal((await auth({ nickname: 'Guest' })).status, 401);
+  assert.equal((await auth({ nickname: 'Guest', password: 'yanlis' })).status, 401);
+  const guest = await (await auth({ nickname: 'Guest', password: 'gizli123' })).json();
+  assert.equal(guest.isOwner, false);
+  assert.equal(guest.ownerKey, undefined);
+
+  // Sahip anahtarıyla şifresiz döner; şifreyi kaldırınca herkes girer.
+  const back = await (await auth({ nickname: 'Owner', ownerKey: first.ownerKey })).json();
+  assert.equal(back.isOwner, true);
+  assert.equal((await post('/api/room/password', { password: null }, guest.sessionToken)).status, 403);
+  assert.equal((await post('/api/room/password', { password: null }, back.sessionToken)).status, 200);
+  assert.equal((await auth({ nickname: 'Guest' })).status, 200);
+});
+
+test('only the author edits a message; the author or the owner deletes it', async () => {
+  const auth = async (nickname: string, extra = {}) => (await post('/api/auth', { roomName: 'edit-room', nickname, ...extra })).json();
+  const owner = await auth('Owner');
+  const author = await auth('Author');
+  const other = await auth('Other');
+  const send = async (token: string) => (await (await post('/api/chat/edit-room/messages', { content: 'ilk' }, token)).json()).chatMessage.id;
+  const call = (method: string, id: string, token: string, body?: object) => fetch(`${base}/api/chat/edit-room/messages/${id}`, {
+    method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined,
+  });
+
+  const id = await send(author.sessionToken);
+  assert.equal((await call('PATCH', id, other.sessionToken, { content: 'x' })).status, 403);
+  assert.equal((await call('PATCH', id, owner.sessionToken, { content: 'x' })).status, 403);
+  assert.equal((await call('PATCH', id, author.sessionToken, { content: 'düzeltildi' })).status, 200);
+  const history = await (await fetch(base + '/api/chat/edit-room/messages', { headers: { Authorization: `Bearer ${author.sessionToken}` } })).json();
+  assert.equal(history.at(-1).content, 'düzeltildi');
+  assert.ok(history.at(-1).editedAt);
+
+  assert.equal((await call('DELETE', id, other.sessionToken)).status, 403);
+  assert.equal((await call('DELETE', id, owner.sessionToken)).status, 200);
+  const second = await send(author.sessionToken);
+  assert.equal((await call('DELETE', second, author.sessionToken)).status, 200);
+  assert.equal((await call('DELETE', second, author.sessionToken)).status, 404);
+});
+
+test('moderation endpoints are for the room owner only', async () => {
+  const owner = await (await post('/api/auth', { roomName: 'mod-room', nickname: 'Owner' })).json();
+  const guest = await (await post('/api/auth', { roomName: 'mod-room', nickname: 'Guest' })).json();
+  assert.equal((await post('/api/room/kick', { identity: 'x_1' }, guest.sessionToken)).status, 403);
+  assert.equal((await post('/api/room/mute', { identity: 'x_1' }, guest.sessionToken)).status, 403);
+  // Gerçek LiveKit sunucusu yok; sahibin isteği yetkiden geçip sunucuda kişiyi bulamaz.
+  assert.equal((await post('/api/room/kick', { identity: 'x_1' }, owner.sessionToken)).status, 404);
+});

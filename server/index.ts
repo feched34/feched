@@ -20,7 +20,7 @@ app.use((req, res, next) => {
   if (origin && isAllowedOrigin(origin)) {
     res.header('Access-Control-Allow-Origin', origin);
     res.header('Access-Control-Allow-Credentials', 'true');
-    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
 
@@ -31,7 +31,7 @@ app.use((req, res, next) => {
   }
 });
 
-// Playlist kuyruğu (200 şarkı) varsayılan 100 KB sınırını aşabilir.
+// Playlist kuyruÄŸu (200 ÅŸarkÄ±) varsayÄ±lan 100 KB sÄ±nÄ±rÄ±nÄ± aÅŸabilir.
 app.use(express.json({ limit: '256kb' }));
 app.use(express.urlencoded({ extended: false }));
 
@@ -46,7 +46,7 @@ app.use((req, res, next) => {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
 
       if (logLine.length > 80) {
-        logLine = logLine.slice(0, 79) + "…";
+        logLine = logLine.slice(0, 79) + "â€¦";
       }
 
       log(logLine);

@@ -3,7 +3,7 @@ import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { storage } from "./storage";
 import { type ChatMessage, type LiveKitTokenResponse } from "@shared/schema";
-import { AccessToken } from "livekit-server-sdk";
+import { AccessToken, RoomServiceClient, TrackType } from "livekit-server-sdk";
 import multer from "multer";
 import path from "path";
 import fs from "fs";
@@ -13,7 +13,8 @@ import { Readable } from "stream";
 import { z } from 'zod';
 import { parseYouTubeLink } from "@shared/youtube-link";
 import { MAX_PLAYLIST_SONGS, resolveYouTubeLink, YouTubeResolveError } from "./youtube";
-import { cleanFileName, createSessionToken, displayNameOf, isAllowedOrigin, isAudioFile, requireSession, verifySessionToken, type Session } from "./security";
+import { cleanFileName, createSessionToken, displayNameOf, hashOwnerKey, hashPassword, isAllowedOrigin, isAudioFile, isImageFile, newOwnerKey, ownerKeyMatches, requireSession, verifyPassword, verifySessionToken, type Session } from "./security";
+import type { Sound } from "@shared/schema";
 
 const MAX_QUEUE_SONGS = 500;
 const MAX_SOUNDS_PER_ROOM = 50;
@@ -62,15 +63,49 @@ const soundIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
 const chatInputSchema = z.object({ content: z.string().trim().min(1).max(4000) });
 const nicknameSchema = z.string().trim().min(1).max(32).regex(/^[^\p{C}<>]+$/u);
 
+const passwordSchema = z.string().min(1).max(100);
+const kickBans = new Map<string, number>(); // "oda|takma ad" -> yasağın bittiği an
+const KICK_BAN_MS = 15 * 60 * 1000;
+
 function formatChatMessage(message: ChatMessage) {
   return {
     id: 'm' + message.id,
     user: { id: message.userId, name: message.userName, avatar: '/logo.png' },
     content: message.content,
     createdAt: new Date(message.createdAt).toISOString(),
-    type: 'text' as const,
+    editedAt: message.editedAt ? new Date(message.editedAt).toISOString() : null,
+    type: message.messageType === 'image' ? 'image' as const : 'text' as const,
+    ...(message.messageType === 'image' && message.mediaUrl ? { mediaUrl: message.mediaUrl } : {}),
   };
 }
+
+function formatSound(sound: Sound) {
+  return {
+    id: sound.id, name: sound.name, filename: sound.name, path: sound.url, uploadedBy: sound.uploadedBy,
+    uploadedAt: new Date(sound.uploadedAt).toISOString(), size: sound.size, mimetype: sound.mimetype,
+  };
+}
+
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  fileFilter: (_req: any, file: Express.Multer.File, cb: any) => {
+    if (['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Sadece resim (JPG, PNG, GIF, WEBP) gönderilebilir'));
+  },
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
+
+function uploadImageToCloudinary(buffer: Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream({ resource_type: 'image', folder: 'chat' }, (error, result) => {
+      if (error) return reject(error);
+      resolve(result!.secure_url);
+    });
+    Readable.from(buffer).pipe(stream);
+  });
+}
+
+const hasCloudinary = () => Boolean(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
 
 interface ExtendedWebSocket extends WebSocket {
   roomId?: string;
@@ -83,8 +118,6 @@ interface ExtendedWebSocket extends WebSocket {
 }
 
 // Oda bazlı soundboard state'ini memory'de tutmak için
-type SoundboardState = { sounds: any[] };
-
 // Video state'ini daha detaylı tutmak için
 type VideoState = {
   isPlaying: boolean;
@@ -94,7 +127,6 @@ type VideoState = {
   lastUpdate: number;
 };
 
-const roomSoundboardState: Record<string, SoundboardState> = Object.create(null);
 const roomVideoState: Record<string, VideoState> = Object.create(null);
 
 // Cloudinary yapılandırması
@@ -225,7 +257,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!isAudioFile(file.buffer)) {
         return res.status(400).json({ message: 'Bu dosya geçerli bir ses dosyası değil' });
       }
-      if ((roomSoundboardState[roomId]?.sounds.length ?? 0) >= MAX_SOUNDS_PER_ROOM) {
+      if ((await storage.getSounds(roomId)).length >= MAX_SOUNDS_PER_ROOM) {
         return res.status(400).json({ message: `Bir odada en fazla ${MAX_SOUNDS_PER_ROOM} ses paylaşılabilir` });
       }
       if (soundId !== undefined && (typeof soundId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(soundId))) {
@@ -245,30 +277,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(500).json({ message: "Ses dosyası yüklenemedi" });
       }
 
-      const soundData = {
-        id: soundId || `sound_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      const saved = await storage.addSound({
+        id: soundId || `sound_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+        roomId,
         name: fileName,
-        filename: fileName,
-        path: cloudinaryUrl, // Artık kalıcı Cloudinary URL'si
+        url: cloudinaryUrl,
         uploadedBy: userId,
-        uploadedAt: new Date().toISOString(),
         size: file.size,
-        mimetype: file.mimetype
-      };
-
-      if (!roomSoundboardState[roomId]) {
-        roomSoundboardState[roomId] = { sounds: [] };
-      }
-      roomSoundboardState[roomId].sounds.push(soundData);
-
-      wss.clients.forEach((client: ExtendedWebSocket) => {
-        if (client.readyState === WebSocket.OPEN && client.roomId === roomId) {
-          client.send(JSON.stringify({
-            type: 'soundboard_state_broadcast',
-            state: roomSoundboardState[roomId]
-          }));
-        }
+        mimetype: file.mimetype,
       });
+      const soundData = formatSound(saved);
+      await broadcastSoundboard(roomId);
 
       res.json({
         success: true,
@@ -293,19 +312,49 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
-      const input = z.object({ nickname: nicknameSchema, roomName: roomIdSchema }).safeParse(req.body);
+      const input = z.object({
+        nickname: nicknameSchema,
+        roomName: roomIdSchema,
+        password: passwordSchema.optional(),
+        ownerKey: z.string().max(100).optional(),
+      }).safeParse(req.body);
       if (!input.success) {
         return res.status(400).json({ message: "Geçerli bir takma ad ve sunucu adı gir" });
       }
-      const { nickname, roomName } = input.data;
+      const { nickname, roomName, password, ownerKey } = input.data;
 
       // Oda adını normalize et — büyük/küçük harf duyarsızlığı için lowercase
       const normalizedRoom = roomName.trim().toLowerCase();
+
+      // Oda ilk kez açılıyorsa açan kişi sahibi olur; isterse şifre koyar.
+      let room = await storage.getRoom(normalizedRoom);
+      let issuedOwnerKey: string | undefined;
+      if (!room) {
+        issuedOwnerKey = newOwnerKey();
+        room = await storage.createRoom({
+          roomId: normalizedRoom,
+          passwordHash: password ? hashPassword(password) : null,
+          ownerKeyHash: hashOwnerKey(issuedOwnerKey),
+        });
+      }
+      const isOwner = Boolean(issuedOwnerKey) || ownerKeyMatches(ownerKey, room.ownerKeyHash);
+
+      if (!isOwner) {
+        const banKey = `${normalizedRoom}|${nickname.toLowerCase()}`;
+        const bannedUntil = kickBans.get(banKey);
+        if (bannedUntil && bannedUntil > Date.now()) {
+          return res.status(403).json({ message: 'Bu odadan çıkarıldın. Biraz sonra tekrar dene.', error: 'KICKED' });
+        }
+        if (room.passwordHash && !(password && verifyPassword(password, room.passwordHash))) {
+          return res.status(401).json({ message: password ? 'Oda şifresi yanlış.' : 'Bu oda şifreli. Şifreyi gir.', error: 'PASSWORD_REQUIRED' });
+        }
+      }
 
       const identity = `${nickname}_${Date.now()}`;
       const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
         identity,
         ttl: '4h',
+        metadata: JSON.stringify({ owner: isOwner }),
       });
 
       token.addGrant({
@@ -318,7 +367,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const jwt = await token.toJwt();
 
-      res.json({ token: jwt, wsUrl: LIVEKIT_WS_URL!, sessionToken: createSessionToken(identity, normalizedRoom) } as LiveKitTokenResponse);
+      const response: LiveKitTokenResponse = {
+        token: jwt,
+        wsUrl: LIVEKIT_WS_URL!,
+        sessionToken: createSessionToken(identity, normalizedRoom, Date.now(), isOwner),
+        ...(issuedOwnerKey ? { ownerKey: issuedOwnerKey } : {}),
+        isOwner,
+        hasPassword: Boolean(room.passwordHash),
+      };
+      res.json(response);
     } catch (error) {
       console.error("Error generating token:", error);
       res.status(500).json({ message: "Failed to generate token" });
@@ -597,6 +654,147 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  const broadcastRoom = (roomId: string, payload: unknown) => {
+    const text = JSON.stringify(payload);
+    wss.clients.forEach((client: ExtendedWebSocket) => {
+      if (client.readyState === WebSocket.OPEN && client.roomId === roomId) client.send(text);
+    });
+  };
+
+  async function broadcastSoundboard(roomId: string) {
+    broadcastRoom(roomId, { type: 'soundboard_state_broadcast', state: { sounds: (await storage.getSounds(roomId)).map(formatSound) } });
+  }
+
+  // Mesajı yalnızca yazan kişi ya da oda sahibi değiştirebilir.
+  async function ownMessage(req: any, res: any) {
+    const session = res.locals.session as Session;
+    const id = Number(String(req.params.messageId).replace(/^m/, ''));
+    if (!Number.isInteger(id) || id <= 0) { res.status(400).json({ message: 'Geçersiz mesaj' }); return null; }
+    const message = await storage.getChatMessage(id);
+    if (!message || message.roomId !== session.room) { res.status(404).json({ message: 'Mesaj bulunamadı' }); return null; }
+    return { message, session, canModerate: session.owner === true, isAuthor: message.userId === session.identity };
+  }
+
+  app.patch("/api/chat/:roomId/messages/:messageId", requireSession, chatLimiter, async (req, res) => {
+    try {
+      const found = await ownMessage(req, res);
+      if (!found) return;
+      if (!found.isAuthor || found.message.messageType !== 'text') return res.status(403).json({ message: 'Bu mesajı düzenleyemezsin' });
+      const input = chatInputSchema.safeParse(req.body);
+      if (!input.success) return res.status(400).json({ message: 'Geçersiz mesaj' });
+      const updated = await storage.editChatMessage(found.message.id, input.data.content);
+      if (updated) broadcastRoom(found.session.room, { type: 'chat_message_edited', message: formatChatMessage(updated) });
+      res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ message: 'Mesaj düzenlenemedi' });
+    }
+  });
+
+  app.delete("/api/chat/:roomId/messages/:messageId", requireSession, chatLimiter, async (req, res) => {
+    try {
+      const found = await ownMessage(req, res);
+      if (!found) return;
+      if (!found.isAuthor && !found.canModerate) return res.status(403).json({ message: 'Bu mesajı silemezsin' });
+      await storage.deleteChatMessage(found.message.id);
+      broadcastRoom(found.session.room, { type: 'chat_message_deleted', id: 'm' + found.message.id });
+      res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ message: 'Mesaj silinemedi' });
+    }
+  });
+
+  app.post("/api/chat/:roomId/image", requireSession, uploadLimiter, imageUpload.single('image'), async (req, res) => {
+    try {
+      const { identity, room } = res.locals.session as Session;
+      const file = req.file;
+      if (!file || !isImageFile(file.buffer)) return res.status(400).json({ message: 'Geçerli bir resim seç' });
+      if (!hasCloudinary()) return res.status(503).json({ message: 'Resim paylaşımı için Cloudinary ayarları gerekli' });
+      const url = await uploadImageToCloudinary(file.buffer);
+      const message = await storage.createChatMessage({
+        roomId: room, userId: identity, userName: displayNameOf(identity), userAvatar: null,
+        content: '', messageType: 'image', mediaUrl: url,
+      });
+      const chatMessage = formatChatMessage(message);
+      broadcastRoom(room, { type: 'chat_message', message: chatMessage });
+      res.json({ success: true, chatMessage });
+    } catch (error) {
+      console.error('Image upload error:', error);
+      res.status(500).json({ message: 'Resim gönderilemedi' });
+    }
+  });
+
+  app.delete("/api/sound/:soundId", requireSession, async (req, res) => {
+    try {
+      const session = res.locals.session as Session;
+      const soundId = soundIdSchema.safeParse(req.params.soundId);
+      if (!soundId.success) return res.status(400).json({ message: 'Invalid sound ID' });
+      const sounds = await storage.getSounds(session.room);
+      const sound = sounds.find(s => s.id === soundId.data);
+      if (!sound) return res.status(404).json({ message: 'Ses bulunamadı' });
+      if (sound.uploadedBy !== session.identity && !session.owner) return res.status(403).json({ message: 'Bu sesi yalnızca yükleyen ya da oda sahibi silebilir' });
+      await storage.deleteSound(session.room, sound.id);
+      // Cloudinary'deki dosya da silinir ki depolama dolmasın.
+      const publicId = sound.url.match(/\/upload\/(?:v\d+\/)?(.+)\.[a-z0-9]+$/i)?.[1];
+      if (publicId && hasCloudinary()) cloudinary.uploader.destroy(publicId, { resource_type: 'video' }).catch(() => {});
+      await broadcastSoundboard(session.room);
+      res.json({ success: true });
+    } catch (error) {
+      res.status(500).json({ message: 'Ses silinemedi' });
+    }
+  });
+
+  // ─── MODERASYON (yalnızca oda sahibi) ─────────────────────────────────────
+  const roomService = () => {
+    if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET || !LIVEKIT_WS_URL) return null;
+    return new RoomServiceClient(LIVEKIT_WS_URL.replace(/^ws/, 'http'), LIVEKIT_API_KEY, LIVEKIT_API_SECRET);
+  };
+  const requireOwner = (_req: any, res: any, next: any) => {
+    if ((res.locals.session as Session).owner !== true) return res.status(403).json({ message: 'Bunu yalnızca oda sahibi yapabilir' });
+    next();
+  };
+  const targetSchema = z.object({ identity: z.string().min(1).max(100) });
+
+  app.post("/api/room/kick", requireSession, requireOwner, async (req, res) => {
+    const input = targetSchema.safeParse(req.body);
+    const service = roomService();
+    if (!input.success) return res.status(400).json({ message: 'Kişi seçilmedi' });
+    if (!service) return res.status(503).json({ message: 'Ses sunucusu ayarlı değil' });
+    const { room, identity } = res.locals.session as Session;
+    if (input.data.identity === identity) return res.status(400).json({ message: 'Kendini atamazsın' });
+    try {
+      kickBans.set(`${room}|${displayNameOf(input.data.identity).toLowerCase()}`, Date.now() + KICK_BAN_MS);
+      await service.removeParticipant(room, input.data.identity);
+      broadcastRoom(room, { type: 'participant_kicked', identity: input.data.identity });
+      res.json({ success: true });
+    } catch (error) {
+      res.status(404).json({ message: 'Kişi odada bulunamadı' });
+    }
+  });
+
+  app.post("/api/room/mute", requireSession, requireOwner, async (req, res) => {
+    const input = targetSchema.safeParse(req.body);
+    const service = roomService();
+    if (!input.success) return res.status(400).json({ message: 'Kişi seçilmedi' });
+    if (!service) return res.status(503).json({ message: 'Ses sunucusu ayarlı değil' });
+    const { room } = res.locals.session as Session;
+    try {
+      const participant = await service.getParticipant(room, input.data.identity);
+      const audio = participant.tracks.filter(track => track.type === TrackType.AUDIO);
+      await Promise.all(audio.map(track => service.mutePublishedTrack(room, input.data.identity, track.sid, true)));
+      res.json({ success: true, muted: audio.length });
+    } catch (error) {
+      res.status(404).json({ message: 'Kişi odada bulunamadı' });
+    }
+  });
+
+  app.post("/api/room/password", requireSession, requireOwner, async (req, res) => {
+    const input = z.object({ password: passwordSchema.nullable() }).safeParse(req.body);
+    if (!input.success) return res.status(400).json({ message: 'Şifre 1-100 karakter olmalı' });
+    const { room } = res.locals.session as Session;
+    await storage.setRoomPassword(room, input.data.password ? hashPassword(input.data.password) : null);
+    res.json({ success: true, hasPassword: Boolean(input.data.password) });
+  });
+
   // WebSocket connection handling
   wss.on('connection', (ws: ExtendedWebSocket, request) => {
     const url = new URL(request.url || '', 'http://localhost');
@@ -636,7 +834,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
           data.roomId = room.data;
           if (roomMusicState[data.roomId]) ws.send(JSON.stringify({ type: 'music_state_broadcast', state: roomMusicState[data.roomId] }));
           if (roomVideoState[data.roomId]) ws.send(JSON.stringify({ type: 'video_state_broadcast', state: roomVideoState[data.roomId] }));
-          if (roomSoundboardState[data.roomId]) ws.send(JSON.stringify({ type: 'soundboard_state_broadcast', state: roomSoundboardState[data.roomId] }));
+          try {
+            const roomSounds = await storage.getSounds(data.roomId);
+            if (roomSounds.length > 0) ws.send(JSON.stringify({ type: 'soundboard_state_broadcast', state: { sounds: roomSounds.map(formatSound) } }));
+          } catch (e) { console.error('Error fetching sounds:', e); }
           try {
             const msgs = await storage.getChatMessagesByRoom(data.roomId, 50);
             if (msgs.length > 0) {
